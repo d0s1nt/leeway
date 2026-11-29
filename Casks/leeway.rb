@@ -2,8 +2,8 @@
 # Install:  brew tap d0s1nt/leeway https://github.com/d0s1nt/leeway
 #           brew install --cask leeway
 cask "leeway" do
-  version "1.2.1"
-  sha256 "ea0268a11bf6bdf4e0d2e897590d2a2ed6277c18d3e4d038fca00fb53e5e5f34"
+  version "1.2.2"
+  sha256 "f4d291c1b28c15c1c14a3e7eebaa2c43cf7fb1c519cde063fd167d54a16985a7"
 
   url "https://github.com/d0s1nt/leeway/releases/download/v#{version}/Leeway-#{version}.dmg"
   name "Leeway"
