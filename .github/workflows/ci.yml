@@ -39,7 +39,7 @@ jobs:
       - name: JSON output and an MCP session
         run: |
           BIN="dist/Leeway.app/Contents/MacOS/Leeway"
-          "$BIN" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d["providers"]) == 6, d'
+          "$BIN" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d["providers"]) == 7, d'
           printf '%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}' \
             '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
@@ -53,7 +53,7 @@ jobs:
           msgs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
           assert [m["id"] for m in msgs] == [1, 2, 3, 4, 5], msgs
           assert all("error" not in m for m in msgs), msgs
-          assert len(msgs[2]["result"]["structuredContent"]["providers"]) == 6
+          assert len(msgs[2]["result"]["structuredContent"]["providers"]) == 7
           assert msgs[4]["result"]["structuredContent"]["windows"] == [], msgs[4]   # a fresh machine has no history
           print("MCP session OK")
           EOF

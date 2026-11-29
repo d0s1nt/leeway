@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.3.0
+
+- Antigravity: weekly and 5-hour limits for its Gemini models and for its Claude
+  and GPT models, from the Antigravity CLI's own `agy -p /usage` (no model call, no
+  conversation, and Leeway doesn't read its sign-in). Checked at most every 15
+  minutes, since it starts the CLI. A 5-hour limit shows once something's used in
+  it. The tool counts as usable while either group has room.
+
+- Settings › Tools: a tick for each AI tool. Untick one and Leeway stops checking it
+  altogether: it doesn't read the tool's sign-in or ask its service, leaves it out
+  of the menu and the menu bar, sends no alerts for it, and tells agents it's
+  turned off (status `turned_off`) rather than giving figures.
+
 ## 1.2.2
 
 - Past weeks show from the start: until a week has finished, the row under each

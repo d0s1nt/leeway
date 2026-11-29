@@ -10,7 +10,7 @@ each AI coding tool signed in on your Mac.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/preview-dark.png">
-  <img src="docs/preview-light.png" width="380" alt="The Leeway dropdown, showing weekly usage bars for Claude, Codex, Grok, Grok Bot and Muse">
+  <img src="docs/preview-light.png" width="380" alt="The Leeway dropdown, showing weekly usage bars for Claude, Codex, Antigravity, Grok, Grok Bot and Muse">
 </picture>
 
 <sub>Illustrative figures.</sub>
@@ -24,11 +24,13 @@ Swift file you can read in a sitting.
 | Claude | Claude Code signed in | Weekly limits, 5-hour window, share by surface |
 | Codex | Codex CLI signed in with ChatGPT | Weekly limit, plan, credits, limit resets |
 | Gemini | Gemini CLI signed in | Per-model quota |
+| Antigravity | `agy` (Antigravity CLI) signed in | Weekly and 5-hour limits for its Gemini models and its Claude and GPT models |
 | Grok Build | `grok` CLI signed in | Weekly limit, plan, pay-as-you-go |
 | Grok Bot | Grok Bot desktop app | Included usage, on-demand spend against cap |
 | Muse Code | `muse` CLI signed in | Weekly and 5-hour windows |
 
-Tools you don't have are left out. On first launch a Setup Check window lists what
+Tools you don't have are left out, and Settings › Tools turns off any you don't
+want checked. On first launch a Setup Check window lists what
 was found and how to set up the rest.
 
 ## Install
@@ -63,7 +65,7 @@ notarized. Upgrading quits Leeway; open it again from Applications.
 Releases are built by GitHub Actions from the tagged commit, with a signed build
 provenance attestation. With the GitHub CLI:
 
-    gh attestation verify Leeway-1.2.2.dmg --repo d0s1nt/leeway
+    gh attestation verify Leeway-1.3.0.dmg --repo d0s1nt/leeway
 
 `SHA256SUMS.txt` on each release lists the checksums.
 </details>
@@ -134,6 +136,7 @@ your Mac's settings.
 | Menu item | What it does |
 |---|---|
 | Refresh Now | Fetches every provider again; shows when it last did. Greyed out while offline |
+| Settings › Tools | A tick for each AI tool. Untick one and Leeway stops checking it: it doesn't read its sign-in or ask its service, doesn't show it, and tells agents it's turned off |
 | Settings › Launch at Login | Starts at login, and relaunches Leeway if it ever crashes |
 | Settings › Compact Menu Bar | On by default: the tool with the most left. Off: every tool's figure |
 | Settings › Show Remaining | Counts down what's left, like the vendors' own screens |
@@ -156,7 +159,8 @@ server with three read-only tools:
   `paid_only`), on-demand dollars, how far through each window it is, when it would
   run out at the current rate, and how old the figures are. Optionally one provider.
   Failures carry an `error_kind`: `needs_sign_in`, `rate_limited`, `format_changed`,
-  `offline`, `keychain` or `other`, so agents never have to read the message.
+  `offline`, `keychain` or `other`, so agents never have to read the message. A tool
+  you've unticked in Settings › Tools is listed with status `turned_off` and no figures.
 - **`best_available`**: the tools that are set up, ranked for taking work now:
   tools that aren't blocked first, free allowance before paid, current figures before
   old ones (`figures_current`), then the most room. Optionally among some providers;
@@ -213,6 +217,11 @@ By default the app only reads. Specifically:
   for past weeks, the lines in `~/.codex/sessions` that report rate limits; only
   their percentages and reset times are kept.
 - **Gemini:** `~/.gemini/oauth_creds.json`, then Google's Code Assist quota endpoints.
+- **Antigravity:** nothing directly. It runs `agy -p /usage`, the CLI's own usage
+  command, which answers without a model call or a conversation; the CLI handles its
+  own sign-in. At most every 15 minutes (Refresh Now asks again), with the CLI's
+  log sent to `/dev/null` so no log files pile up. Its "Claude" limits cover the
+  Claude and GPT models group.
 - **Grok Build:** nothing directly. It runs `grok agent stdio` and asks the agent for
   billing, so the CLI handles its own sign-in.
 - **Grok Bot:** the reading the app already cached in `~/Library/Application Support/Grok Bot/`.

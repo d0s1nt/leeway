@@ -27,6 +27,9 @@ struct UsageWindow {
     /// A limit on one model only (Claude's "Weekly Opus", each Gemini model's quota). When it fills, other models
     /// still work, so it neither drives the headline nor blocks the tool while a tool-wide allowance exists.
     var scoped = false
+    /// Limits that apply to one group of models (Antigravity's Gemini models, or its Claude and GPT ones): the tool
+    /// can take work while any group has nothing full.
+    var group: String? = nil
 
     var headline: Bool { kind == .allowance }
     var isFull: Bool { usedPercent >= 99.5 }
@@ -86,6 +89,17 @@ struct ProviderStatus {
     var availability: Availability {
         // The latest of some reset dates, or nil (unknown) if any of them is unknown.
         func latest(_ ds: [Date?]) -> Date? { ds.contains(where: { $0 == nil }) ? nil : ds.compactMap { $0 }.max() }
+        // Grouped limits: usable while some group has no full limit; otherwise back when the first group is.
+        let grouped = Dictionary(grouping: windows.filter { $0.group != nil && $0.kind != .spend }, by: { $0.group! })
+        if !grouped.isEmpty {
+            var backs: [Date?] = []
+            for ws in grouped.values {
+                let full = ws.filter(\.isFull)
+                if full.isEmpty { return .available }
+                backs.append(latest(full.map(\.resetsAt)))
+            }
+            return .blocked(until: backs.contains(where: { $0 == nil }) ? nil : backs.compactMap { $0 }.min())
+        }
         // A full short window blocks whatever the allowance says, even when on-demand money is left.
         let fullShort = windows.filter { $0.kind == .short && $0.isFull }
         let shortBack: Date?? = fullShort.isEmpty ? .none : .some(latest(fullShort.map(\.resetsAt)))
@@ -306,10 +320,11 @@ func iso(_ s: String?) -> Date? {
 @discardableResult
 /// Runs a program and returns (exit status, combined output). A program still running after `timeout` seconds is
 /// terminated, then killed, and reported as exit status -2, so a hung tool can never wedge a refresh.
-func run(_ cmd: String, _ args: [String], timeout: TimeInterval = 30, input: Data? = nil) -> (Int32, String) {
+func run(_ cmd: String, _ args: [String], timeout: TimeInterval = 30, input: Data? = nil, cwd: String? = nil) -> (Int32, String) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: cmd)
     p.arguments = args
+    if let c = cwd { p.currentDirectoryURL = URL(fileURLWithPath: c) }
     let inPipe = input.map { _ in Pipe() }
     p.standardInput = inPipe ?? FileHandle.nullDevice
     let pipe = Pipe()
@@ -358,7 +373,25 @@ let mcpServerName = "leeway"
 let projectRepo = "d0s1nt/leeway"
 let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "dev"
 /// Display order in the menu bar and the dropdown.
-let allProviders: [Provider] = [ClaudeProvider(), CodexProvider(), GeminiProvider(), GrokProvider(), GrokBotProvider(), MuseProvider()]
+let allProviders: [Provider] = [ClaudeProvider(), CodexProvider(), GeminiProvider(), AntigravityProvider(), GrokProvider(), GrokBotProvider(), MuseProvider()]
+
+/// Set for a refresh the user asked for, so checks that are otherwise spaced out (Antigravity's) run now.
+var forceSlowChecks = false
+
+/// Which tools Leeway checks, from Settings › Tools. An unticked tool isn't touched at all: its sign-in isn't read,
+/// nothing is asked of its service, it isn't shown, and agents are told it's turned off. All are on at first.
+enum ToolChoice {
+    static let key = "toolsOff"
+    /// Provider ids (as agents see them) that are turned off.
+    static var off: Set<String> { Set(UserDefaults.standard.stringArray(forKey: key) ?? []) }
+    static func isOn(_ name: String) -> Bool { !off.contains(UsageExport.id(name)) }
+    static func set(_ name: String, on: Bool) {
+        var o = off
+        if on { o.remove(UsageExport.id(name)) } else { o.insert(UsageExport.id(name)) }
+        UserDefaults.standard.set(o.sorted(), forKey: key)
+    }
+    static var onProviders: [Provider] { allProviders.filter { isOn($0.name) } }
+}
 let menuWidth: CGFloat = 380
 /// Window lengths, typed: older Swift compilers won't infer TimeInterval from integer literals in ternaries.
 let fiveHours: TimeInterval = 5 * 3600, oneDay: TimeInterval = 86400, oneWeek: TimeInterval = 7 * 86400
@@ -687,6 +720,9 @@ struct GeminiProvider: Provider {
                         st.needsSetup = true
                         st.note = "Needs a Google Cloud project: add GOOGLE_CLOUD_PROJECT=<id> to ~/.gemini/.env (Leeway reads it there, not from your shell profile). Click for setup docs."
                         st.link = URL(string: "https://github.com/google-gemini/gemini-cli/blob/main/docs/get-started/authentication.md")
+                    } else if code == "UNSUPPORTED_CLIENT" {
+                        // The Antigravity CLI keeps its Google sign-in in the same file; whichever signed in last owns it.
+                        st.note = "Google won't give Gemini CLI quota for this sign-in. If Antigravity signed in after the Gemini CLI, it replaced its sign-in: run `gemini` to sign in again, or untick Gemini in Settings › Tools."
                     } else {
                         st.note = "Not eligible (\(code)); quota unavailable"
                     }
@@ -865,6 +901,70 @@ final class ACPClient {
         while proc.isRunning && Date() < deadline2 { Thread.sleep(forTimeInterval: 0.1) }
         if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
         proc.waitUntilExit()
+    }
+}
+
+/// Antigravity (Google). Asks the Antigravity CLI itself: `agy -p /usage` prints the quota it shows you, without
+/// a model call or a conversation, so Leeway never reads its sign-in. It starts the CLI, so at most every 15
+/// minutes (Refresh Now asks again), with its log sent nowhere so no files pile up.
+struct AntigravityProvider: Provider {
+    let name = "Antigravity"
+    let short = "A"
+    static let minInterval: TimeInterval = 15 * 60
+    private static var last: (at: Date, status: ProviderStatus)?
+    private static let lock = NSLock()
+
+    func fetch() -> ProviderStatus {
+        var st = ProviderStatus(name: name, short: short, link: URL(string: "https://antigravity.google"))
+        guard let agy = Tools.find("agy") else {
+            st.missing = "The `agy` command wasn't found. Install the Antigravity CLI and run `agy` to sign in."
+            return st
+        }
+        Self.lock.lock(); let cached = Self.last; Self.lock.unlock()
+        if let c = cached, !forceSlowChecks, Date().timeIntervalSince(c.at) < Self.minInterval { return c.status }
+        let (code, out) = run(agy, ["-p", "/usage", "--output-format", "json", "--log-file", "/dev/null", "--print-timeout", "30s"],
+                              timeout: 45, cwd: NSTemporaryDirectory())
+        Self.parse(out, exitCode: code, into: &st)
+        if st.error == nil { Self.lock.lock(); Self.last = (Date(), st); Self.lock.unlock() }
+        return st
+    }
+
+    /// The CLI's JSON: command.data.groups[].buckets[] with a window ("weekly" or "5h"), remaining_fraction and
+    /// reset_time. A bucket not used yet has no reset time (sent as 1970).
+    static func parse(_ out: String, exitCode: Int32 = 0, into st: inout ProviderStatus) {
+        let o = out.firstIndex(of: "{").flatMap { a in out.lastIndex(of: "}").flatMap { b in
+            (try? JSONSerialization.jsonObject(with: Data(out[a...b].utf8))) as? [String: Any] } }
+        let groups = ((o?["command"] as? [String: Any])?["data"] as? [String: Any])?["groups"] as? [[String: Any]]
+        if groups == nil, ["not logged in", "not signed in", "log in", "sign in"].contains(where: out.lowercased().contains) {
+            st.error = "Antigravity isn't signed in. Run `agy` to sign in."; return
+        }
+        guard o != nil else {
+            st.error = exitCode == 0 ? "The Antigravity CLI's /usage output wasn't understood; its format may have changed. Try Check for Updates."
+                                     : "The Antigravity CLI couldn't report usage (exit \(exitCode)): \(redacted(String(out.prefix(160))))"
+            return
+        }
+        for g in groups ?? [] {
+            let full = g["name"] as? String ?? "Models"
+            // Short enough for the row: "Gemini Models" → Gemini, "Claude and GPT models" → Claude (the tooltip-free
+            // column fits about 15 characters); agents get the full group name.
+            let shortName = full.split(separator: " ").first.map(String.init) ?? full
+            for bk in g["buckets"] as? [[String: Any]] ?? [] {
+                let window = bk["window"] as? String ?? ""
+                let (label, kind, len): (String, UsageWindow.Kind, TimeInterval)
+                switch window {
+                case "weekly": (label, kind, len) = ("\(shortName) weekly", .allowance, oneWeek)
+                case "5h": (label, kind, len) = ("\(shortName) 5-hour", .short, fiveHours)
+                default: continue
+                }
+                let reset = iso(bk["reset_time"] as? String).flatMap { $0.timeIntervalSince1970 > 86400 ? $0 : nil }
+                // Zero is left out of the JSON, so a missing fraction with a reset time means nothing left.
+                guard let frac = (bk["remaining_fraction"] as? Double) ?? (reset != nil ? 0 : nil) else { continue }
+                if kind == .short && frac >= 1 { continue }   // an untouched 5-hour limit says nothing; shown once used
+                st.windows.append(UsageWindow(label: label, usedPercent: min(100, max(0, (1 - frac) * 100)), resetsAt: reset,
+                                              kind: kind, windowSeconds: len, scoped: kind == .allowance, group: full))
+            }
+        }
+        if st.windows.isEmpty { st.error = "The Antigravity CLI's /usage output had no limits Leeway knows; its format may have changed. Try Check for Updates." }
     }
 }
 
@@ -1489,7 +1589,10 @@ final class HistoryRowView: NSView {
     /// down the half-made view.)
     static func make(_ series: UsageHistory.Series?, at now: Date = Date()) -> HistoryRowView? {
         let (p, c) = UsageHistory.split(series, at: now)
-        return p.isEmpty && c == nil ? nil : HistoryRowView(series, past: p, current: c)
+        // Nothing finished and nothing used yet: an unused allowance's reset time can slide (Antigravity's is always
+        // a week away until it's used), so "shown from" would keep moving.
+        if p.isEmpty && (c?.peak ?? 0) <= 0 { return nil }
+        return HistoryRowView(series, past: p, current: c)
     }
     private init(_ series: UsageHistory.Series?, past p: [UsageHistory.Period], current c: UsageHistory.Period?) {
         past = Array(p.suffix(Self.shownPeriods)); current = c
@@ -1714,7 +1817,7 @@ enum MenuBarTitle {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let menu = NSMenu()
-    let providers: [Provider] = allProviders
+    var providers: [Provider] { ToolChoice.onProviders }
     var statuses: [ProviderStatus] = []
     var lastUpdate: Date?
     var refreshing = false
@@ -1739,7 +1842,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         UNUserNotificationCenter.current().delegate = self
         // Start from the last saved figures, so a restart never blanks the menu and a rate limit on the first
         // fetch keeps showing them (marked stale) instead of an error.
-        statuses = UsageExport.load()
+        statuses = UsageExport.load().filter { ToolChoice.isOn($0.name) }
         if UsageHistory.enabled { history = UsageHistory.load(); backfillCodexHistory() }
         if !statuses.isEmpty { updateTitle() }
         rebuildMenu()
@@ -1801,6 +1904,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         guard !refreshing, online else { return }
         refreshing = true
         keychainTimeout = manual || lastUpdate == nil ? 300 : 20
+        forceSlowChecks = manual
         rebuildMenu()
         let provs = providers
         let previous = statuses
@@ -1820,7 +1924,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             }
             group.wait()
             DispatchQueue.main.async {
-                self.statuses = results.compactMap { $0 }.map { self.merge($0) }
+                // A tool turned off while this refresh was under way stays off.
+                self.statuses = results.compactMap { $0 }.filter { ToolChoice.isOn($0.name) }.map { self.merge($0) }
                 self.lastUpdate = Date()
                 if self.hadLiveRefresh { self.postAlerts(previous: previous, current: self.statuses) }
                 self.hadLiveRefresh = true
@@ -1950,6 +2055,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         menu.addItem(r)
 
         let settings = NSMenu(title: "Settings")
+        let tools = NSMenu(title: "Tools")
+        for p in allProviders {
+            let i = NSMenuItem(title: p.name, action: #selector(toggleTool(_:)), keyEquivalent: "")
+            i.target = self; i.representedObject = p.name; i.state = ToolChoice.isOn(p.name) ? .on : .off
+            i.toolTip = "Untick to stop checking \(p.name): Leeway won't read its sign-in or ask its service, and won't show it or offer it to agents"
+            tools.addItem(i)
+        }
+        let ti = NSMenuItem(title: "Tools", action: nil, keyEquivalent: ""); ti.submenu = tools
+        ti.toolTip = "Choose which AI tools Leeway checks"
+        settings.addItem(ti)
+        settings.addItem(.separator())
         func toggle(_ title: String, _ sel: Selector, _ on: Bool, _ tip: String) {
             let i = NSMenuItem(title: title, action: sel, keyEquivalent: ""); i.target = self; i.state = on ? .on : .off; i.toolTip = tip
             settings.addItem(i)
@@ -2221,6 +2337,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
     }
 
+    /// Settings › Tools. At least one stays on, or there'd be nothing to show.
+    @objc func toggleTool(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        let on = !ToolChoice.isOn(name)
+        if !on && ToolChoice.onProviders.count <= 1 { NSSound.beep(); return }
+        ToolChoice.set(name, on: on)
+        if on {
+            refresh(manual: true)
+        } else {
+            statuses.removeAll { $0.name == name }
+            let snap = statuses
+            DispatchQueue.global(qos: .utility).async { UsageExport.writeSnapshot(snap) }
+            updateTitle()
+        }
+        rebuildMenu()
+    }
+
     @objc func toggleHistory() {
         if UsageHistory.enabled {
             let a = NSAlert()
@@ -2411,6 +2544,9 @@ if let i = CommandLine.arguments.firstIndex(of: "--render-preview"), i + 1 < Com
     let demo: [ProviderStatus] = [
         ProviderStatus(name: "Claude", short: "C", plan: "Max", windows: [w("Weekly (all)", 46, 2.6), w("Weekly Opus", 18, 2.6)], note: "This week: Claude Code 81% · Chats 19%"),
         ProviderStatus(name: "Codex", short: "X", plan: "Pro", windows: [w("Weekly limit", 31, 4.2)]),
+        ProviderStatus(name: "Antigravity", short: "A", windows: [UsageWindow(label: "Gemini weekly", usedPercent: 22, resetsAt: Date().addingTimeInterval(5.6 * day), windowSeconds: oneWeek, scoped: true, group: "Gemini Models"),
+                                                                  UsageWindow(label: "Gemini 5-hour", usedPercent: 35, resetsAt: Date().addingTimeInterval(3 * 3600), kind: .short, windowSeconds: fiveHours, group: "Gemini Models"),
+                                                                  UsageWindow(label: "Claude weekly", usedPercent: 8, resetsAt: Date().addingTimeInterval(6.1 * day), windowSeconds: oneWeek, scoped: true, group: "Claude and GPT models")]),
         ProviderStatus(name: "Grok", short: "K", plan: "SuperGrok", windows: [w("Weekly limit", 12, 5.1)]),
         ProviderStatus(name: "Grok Bot", short: "B", plan: "Grok Bot Plan", windows: [w("Included usage", 27, 6.3), w("On-demand", 40, nil, kind: .spend, len: nil, money: .init(used: 32, cap: 80))]),
         ProviderStatus(name: "Muse", short: "M", plan: "Muse Code Power Usage", windows: [w("Weekly", 64, 3.4), w("5-hour window", 92, 0.08, kind: .short, len: fiveHours)]),
@@ -2466,11 +2602,13 @@ if let i = CommandLine.arguments.firstIndex(of: "--render-preview"), i + 1 < Com
 
 
 /// Every provider, fetched in parallel.
+/// Every tool that's turned on in Settings › Tools, checked at once.
 func fetchAll() -> [ProviderStatus] {
-    var out = [ProviderStatus?](repeating: nil, count: allProviders.count)
+    let provs = ToolChoice.onProviders
+    var out = [ProviderStatus?](repeating: nil, count: provs.count)
     let lock = NSLock()
-    DispatchQueue.concurrentPerform(iterations: allProviders.count) { i in
-        let r = allProviders[i].fetch()
+    DispatchQueue.concurrentPerform(iterations: provs.count) { i in
+        let r = provs[i].fetch()
         lock.lock(); out[i] = r; lock.unlock()
     }
     return out.compactMap { $0 }
@@ -2486,8 +2624,9 @@ enum UsageExport {
     static func round1(_ v: Double) -> Double { (v * 10).rounded() / 10 }
 
     /// The JSON shape agents see. Deliberately excludes the signed-in account and anything credential-like.
-    static func object(_ statuses: [ProviderStatus], generated: Date = Date()) -> [String: Any] {
-        let providers: [[String: Any]] = statuses.map { s in
+    /// `off`: ids of tools turned off in Settings, listed with status turned_off and no figures.
+    static func object(_ statuses: [ProviderStatus], generated: Date = Date(), off: Set<String> = []) -> [String: Any] {
+        var providers: [[String: Any]] = statuses.filter { !off.contains(id($0.name)) }.map { s in
             let state = s.missing != nil ? "not_set_up" : s.error != nil ? "error" : s.staleSince != nil ? "stale" : s.windows.isEmpty ? "no_data" : "ok"
             let main = s.headlineWindows.max { $0.usedPercent < $1.usedPercent }
             let asOf = s.staleSince ?? s.fetchedAt
@@ -2510,13 +2649,20 @@ enum UsageExport {
                         "resets_at": isoString(w.resetsAt), "counts_toward_headline": s.headlineWindows.contains { $0.label == w.label }, "per_model": w.scoped,
                         "window_seconds": w.windowSeconds.map { Int($0) } as Any? ?? NSNull(),
                         "elapsed_percent": w.elapsed(at: generated).map { round1($0 * 100) } as Any? ?? NSNull(),
-                        "projected_run_out_at": isoString(w.projectedRunOut(at: generated)), "assumed_reset": w.assumedReset]
+                        "projected_run_out_at": isoString(w.projectedRunOut(at: generated)), "assumed_reset": w.assumedReset,
+                        "group": w.group as Any? ?? NSNull()]
                     if let m = w.money { o["spend_usd"] = m.used; o["cap_usd"] = m.cap }
                     return o
                 },
                 "message": (s.missing ?? s.error ?? s.note) as Any? ?? NSNull(),
                 "data_as_of": isoString(s.staleSince ?? s.fetchedAt),
             ]
+        }
+        providers += allProviders.filter { off.contains(id($0.name)) }.map { p in
+            ["id": id(p.name), "name": p.name, "status": "turned_off", "plan": NSNull(), "error_kind": NSNull(), "needs_setup": false,
+             "figures_current": false, "usable_now": false, "paid_only": false, "blocked_until": NSNull(), "data_age_seconds": NSNull(),
+             "used_percent": NSNull(), "remaining_percent": NSNull(), "resets_at": NSNull(), "windows": [] as [Any],
+             "message": "Turned off in Leeway's Settings › Tools", "data_as_of": NSNull()]
         }
         return ["schema_version": schemaVersion, "app": productName, "version": appVersion, "generated_at": isoString(generated), "providers": providers]
     }
@@ -2532,8 +2678,8 @@ enum UsageExport {
         if ["offline", "network", "timed out", "could not be found", "not connected", "connection"].contains(where: e.contains) { return "offline" }
         return "other"
     }
-    static func data(_ statuses: [ProviderStatus], pretty: Bool = true) -> Data {
-        (try? JSONSerialization.data(withJSONObject: object(statuses), options: pretty ? [.prettyPrinted, .sortedKeys] : [.sortedKeys])) ?? Data("{}".utf8)
+    static func data(_ statuses: [ProviderStatus], pretty: Bool = true, off: Set<String> = []) -> Data {
+        (try? JSONSerialization.data(withJSONObject: object(statuses, off: off), options: pretty ? [.prettyPrinted, .sortedKeys] : [.sortedKeys])) ?? Data("{}".utf8)
     }
     /// Reads the snapshot back into statuses, for a quick start after a restart and for agents. Old figures are kept,
     /// with their age: Grok Bot's own reading can be a week old and still be the latest there is.
@@ -2543,7 +2689,7 @@ enum UsageExport {
         let savedAt = iso(o["generated_at"] as? String) ?? .distantPast
         return ps.compactMap { p in
             guard let name = p["name"] as? String, let prov = allProviders.first(where: { $0.name == name }),
-                  let asOf = iso(p["data_as_of"] as? String) else { return nil }
+                  p["status"] as? String != "turned_off", let asOf = iso(p["data_as_of"] as? String) else { return nil }
             var st = ProviderStatus(name: name, short: prov.short)
             st.plan = p["plan"] as? String
             st.fetchedAt = asOf
@@ -2563,7 +2709,7 @@ enum UsageExport {
                 let kind = (w["kind"] as? String).flatMap(UsageWindow.Kind.init(rawValue:)) ?? ((w["counts_toward_headline"] as? Bool ?? true) ? .allowance : .short)
                 let money = (w["spend_usd"] as? Double).flatMap { u in (w["cap_usd"] as? Double).map { UsageWindow.Money(used: u, cap: $0) } }
                 return UsageWindow(label: l, usedPercent: u, resetsAt: iso(w["resets_at"] as? String), kind: kind, windowSeconds: w["window_seconds"] as? Double, money: money,
-                                   assumedReset: w["assumed_reset"] as? Bool ?? false, scoped: w["per_model"] as? Bool ?? false)
+                                   assumedReset: w["assumed_reset"] as? Bool ?? false, scoped: w["per_model"] as? Bool ?? false, group: w["group"] as? String)
             }
             return st.rolledOver()
         }
@@ -2573,7 +2719,7 @@ enum UsageExport {
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             // Created 0600 before anything is written into it, then renamed into place.
-            try writeKeepingPermissions(data(statuses), to: url.path)
+            try writeKeepingPermissions(data(statuses, off: ToolChoice.off), to: url.path)
         } catch {}
     }
     /// Whether the menu bar app is running. An agent's process never registers as an app, but leave it out anyway.
@@ -2586,13 +2732,13 @@ enum UsageExport {
     /// app does it so a failure keeps them, and saved for the next agent.
     static func current(maxAge: TimeInterval = 600) -> Data {
         // Re-read and re-serialised rather than passed through, so ages, pace and rollover are as of now.
-        let saved = load()
+        let saved = load().filter { ToolChoice.isOn($0.name) }
         let age = ((try? FileManager.default.attributesOfItem(atPath: snapshotURL.path))?[.modificationDate] as? Date).map { Date().timeIntervalSince($0) }
         let running = appRunning
-        if !saved.isEmpty, running || (age ?? .infinity) < maxAge { return data(saved) }
+        if !saved.isEmpty, running || (age ?? .infinity) < maxAge { return data(saved, off: ToolChoice.off) }
         let live = fetchAll().map { f in ProviderStatus.merged(f, over: saved.first { $0.short == f.short }) }
         if !running { writeSnapshot(live) }
-        return data(live)
+        return data(live, off: ToolChoice.off)
     }
 }
 
@@ -2819,8 +2965,8 @@ enum MCPServer {
     static let tools: [[String: Any]] = [
         ["name": "get_usage",
          "title": "AI tool usage",
-         "description": "How much of each AI coding tool's allowance (Claude Code, Codex, Gemini CLI, Grok Build, Grok Bot, Muse Code) has been used on this Mac, with the remaining percentage and when each limit resets. Providers that aren't set up are listed with status not_set_up.",
-         "inputSchema": ["type": "object", "properties": ["provider": ["type": "string", "description": "Optional provider id or name, e.g. claude, codex, gemini, grok, grok-bot, muse."]], "additionalProperties": false],
+         "description": "How much of each AI coding tool's allowance (Claude Code, Codex, Gemini CLI, Antigravity, Grok Build, Grok Bot, Muse Code) has been used on this Mac, with the remaining percentage and when each limit resets. Providers that aren't set up are listed with status not_set_up, and ones the user turned off in Leeway with status turned_off.",
+         "inputSchema": ["type": "object", "properties": ["provider": ["type": "string", "description": "Optional provider id or name, e.g. claude, codex, gemini, antigravity, grok, grok-bot, muse."]], "additionalProperties": false],
          "annotations": ["readOnlyHint": true, "openWorldHint": false]],
         ["name": "best_available",
          "title": "Tool with the most allowance left",
@@ -2830,7 +2976,7 @@ enum MCPServer {
         ["name": "get_usage_history",
          "title": "AI tool usage history",
          "description": "How high each AI tool's allowance got in each of its recent periods (weeks, days or months), up to the last 26, plus the current period so far and the average peak. Recorded on this Mac by the Leeway menu bar app while it runs; Codex's weeks from before that come from Codex's own logs (source codex_logs). Useful for judging whether this week's usage is unusual or how much headroom is typical.",
-         "inputSchema": ["type": "object", "properties": ["provider": ["type": "string", "description": "Optional provider id or name, e.g. claude, codex, gemini, grok, grok-bot, muse."]], "additionalProperties": false],
+         "inputSchema": ["type": "object", "properties": ["provider": ["type": "string", "description": "Optional provider id or name, e.g. claude, codex, gemini, antigravity, grok, grok-bot, muse."]], "additionalProperties": false],
          "annotations": ["readOnlyHint": true, "openWorldHint": false]],
     ]
 
@@ -3208,6 +3354,39 @@ enum SelfTest {
         try? FileManager.default.removeItem(at: rtmp)
         check(rback?.error != nil && rback?.windows.first?.assumedReset == true && rback?.windows.last?.scoped == true, "snapshot keeps errors, resets and per-model limits")
         check(UsageExport.object([])["schema_version"] as? Int == 1, "schema version")
+        // Antigravity: the CLI's own /usage JSON. Two groups of models, each with a weekly and a 5-hour limit; the
+        // tool can take work while either group has nothing full.
+        func agUsage(gWeek: String, g5: String, cWeek: String, c5: String, cReset: String = "1970-01-01T00:00:00Z") -> String {
+            #"warming up\n{"conversation_id":"","status":"SUCCESS","response":"…","usage":{"total_tokens":0},"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly",\#(gWeek),"reset_time":"2030-03-20T10:00:00Z"},{"id":"gemini-5h","window":"5h",\#(g5),"reset_time":"2030-03-15T15:00:00Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly",\#(cWeek),"reset_time":"\#(cReset)"},{"id":"3p-5h","window":"5h",\#(c5),"reset_time":"\#(cReset)"}]},{"name":"Later","buckets":[{"window":"monthly","remaining_fraction":0.5}]}]}}}"#
+        }
+        var ag = blank("Antigravity")
+        AntigravityProvider.parse(agUsage(gWeek: #""remaining_fraction":0.6"#, g5: #""remaining_fraction":0"#, cWeek: #""remaining_fraction":1"#, c5: #""remaining_fraction":1"#), into: &ag)
+        check(ag.error == nil && ag.windows.map(\.label) == ["Gemini weekly", "Gemini 5-hour", "Claude weekly"]
+              && ag.windows.map(\.usedPercent).map { $0.rounded() } == [40, 100, 0] && ag.windows[2].resetsAt == nil && ag.windows[1].kind == .short
+              && ag.windows[2].group == "Claude and GPT models" && ag.headline.map { $0.rounded() } == 40, "antigravity usage \(ag.windows.map(\.label)) \(String(describing: ag.error))")
+        check(ag.availability == .available, "antigravity: one group full, the other free, still usable")
+        var agBoth = blank("Antigravity")
+        AntigravityProvider.parse(agUsage(gWeek: #""remaining_fraction":0.6"#, g5: "\"x\":0", cWeek: "\"x\":0", c5: #""remaining_fraction":0.9"#, cReset: "2030-03-18T09:00:00Z"), into: &agBoth)
+        check(agBoth.windows[1].usedPercent == 100 && agBoth.availability == .blocked(until: iso("2030-03-15T15:00:00Z")),
+              "antigravity: both groups full is blocked until the first is back \(agBoth.availability)")
+        var agOut = blank("Antigravity"); AntigravityProvider.parse("Error: You are not logged into Antigravity. Run agy to sign in.", exitCode: 1, into: &agOut)
+        var agOdd = blank("Antigravity"); AntigravityProvider.parse(#"{"status":"SUCCESS","command":{"name":"usage","data":{}}}"#, into: &agOdd)
+        check(agOut.error.map(AppDelegate.needsUser) == true && agOdd.error.map(UsageExport.errorKind) == "format_changed", "antigravity sign-in and format errors")
+        let agBack = UsageExport.load(from: { let u = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("leeway-selftest-ag-\(getpid()).json")
+                                             try? UsageExport.data([ag]).write(to: u); return u }())
+        check(agBack.first?.windows.compactMap(\.group).count == 3 && agBack.first?.availability == .available, "antigravity groups survive a restart")
+        // Tools turned off in Settings › Tools: listed for agents as turned off, with no figures, and never read back.
+        let offObj = UsageExport.object([exp, k], off: ["codex", "gemini"])["providers"] as? [[String: Any]] ?? []
+        let offIds = offObj.map { $0["id"] as? String ?? "" }
+        let offEntry = offObj.first { $0["id"] as? String == "codex" } ?? [:]
+        check(offIds.filter { $0 == "codex" }.count == 1 && offIds.contains("gemini") && offEntry["status"] as? String == "turned_off"
+              && offEntry["used_percent"] is NSNull && (offEntry["windows"] as? [Any])?.isEmpty == true && offEntry["usable_now"] as? Bool == false,
+              "turned-off tools are listed without figures \(offIds)")
+        let offTmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("leeway-selftest-off-\(getpid()).json")
+        try? UsageExport.data([exp, k], off: ["gemini"]).write(to: offTmp)
+        let offBack = UsageExport.load(from: offTmp)
+        try? FileManager.default.removeItem(at: offTmp)
+        check(offBack.count == 2 && !offBack.contains { $0.name == "Gemini" }, "turned-off tools aren't read back as figures \(offBack.map(\.name))")
 
         var setup = blank("Gemini"); setup.needsSetup = true; setup.note = "add a project"
         check(HeaderRowView.state(setup).text == "setup needed" && HeaderRowView.state(blank("Muse")).text == "no figures yet", "setup needed vs no figures yet")
@@ -3378,7 +3557,9 @@ enum SelfTest {
         // tool-wide allowance, not a per-model one.
         let hfirst = HistoryRowView.make(UsageHistory.Series(windowSeconds: oneWeek, periods: [.init(end: Date().addingTimeInterval(3600), peak: 9, lastSeen: Date())]))
         check(hfirst?.label == "Past weeks" && hfirst?.summary.hasPrefix("shown from ") == true, "history row before a week has finished \(hfirst?.summary ?? "nil")")
-        check(HistoryRowView.make(UsageHistory.Series(windowSeconds: oneWeek, periods: [])) == nil && HistoryRowView.make(nil) == nil, "no history row with nothing recorded")
+        check(HistoryRowView.make(UsageHistory.Series(windowSeconds: oneWeek, periods: [])) == nil && HistoryRowView.make(nil) == nil
+              && HistoryRowView.make(UsageHistory.Series(windowSeconds: oneWeek, periods: [.init(end: Date().addingTimeInterval(oneWeek), peak: 0, lastSeen: Date())])) == nil,
+              "no history row with nothing recorded or used")
         let hone = HistoryRowView.make(UsageHistory.Series(windowSeconds: oneWeek, periods: [.init(end: Date().addingTimeInterval(-60), peak: 79, lastSeen: Date().addingTimeInterval(-120)),
                                                                                             .init(end: Date().addingTimeInterval(oneWeek), peak: 0, lastSeen: Date())]))
         check(hone?.label == "Last week" && hone?.summary == (showRemaining ? "had 21% left" : "reached 79%"), "one past week isn't 'usually' \(hone?.summary ?? "nil")")
@@ -3412,7 +3593,7 @@ if CommandLine.arguments.contains("--mcp") { MCPServer.serve() }
 
 if CommandLine.arguments.contains("--json") {
     // Same JSON the MCP server returns. --live skips the menu bar app's snapshot.
-    let d = CommandLine.arguments.contains("--live") ? UsageExport.data(fetchAll()) : UsageExport.current()
+    let d = CommandLine.arguments.contains("--live") ? UsageExport.data(fetchAll(), off: ToolChoice.off) : UsageExport.current()
     writeStdout(d + Data("\n".utf8))
     exit(0)
 }
