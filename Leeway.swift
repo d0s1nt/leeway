@@ -937,7 +937,7 @@ struct MuseProvider: Provider {
             if let (reset, seen) = lastQuotaExhausted() {
                 if reset > Date() {
                     st.fetchedAt = seen
-                    st.windows.append(UsageWindow(label: "Subscription window", usedPercent: 100, resetsAt: reset))
+                    st.windows.append(UsageWindow(label: "Subscription", usedPercent: 100, resetsAt: reset))
                     st.note = "Quota exhausted — from Muse's last refused request (\(agoShort(seen)) ago)"
                     return st
                 } else if reset > Date().addingTimeInterval(-7 * 86400) {
@@ -956,7 +956,7 @@ struct MuseProvider: Provider {
         let asOf = (allowance["asOfMs"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) }.map { min($0, now) } ?? now
         if let (reset, seen) = lastQuotaExhausted(), seen > asOf, reset > Date() {
             st.fetchedAt = seen
-            st.windows.append(UsageWindow(label: "Subscription window", usedPercent: 100, resetsAt: reset))
+            st.windows.append(UsageWindow(label: "Subscription", usedPercent: 100, resetsAt: reset))
             st.note = "Quota exhausted — from Muse's last refused request (\(agoShort(seen)) ago)"
             if let plan = allowance["tier"] as? String { st.plan = plan }
             return st
@@ -1403,6 +1403,8 @@ final class UsageRowView: NSView {
         self.quiet = quiet
         super.init(frame: NSRect(x: 0, y: 0, width: menuWidth, height: 24))
         var tip: [String] = []
+        // A label too long for its column is cut short when drawn; the tooltip has it whole.
+        if NSAttributedString(string: w.label, attributes: [.font: NSFont.systemFont(ofSize: 12)]).size().width > 108 { tip.append(w.label) }
         if let r = w.resetsAt { tip.append("Resets \(absolute(r))") }
         if w.assumedReset { tip.append("Its reset time has passed since this reading; the next refresh brings the new figure") }
         if let e = w.elapsed(), w.kind != .spend {
@@ -2594,8 +2596,10 @@ enum UsageHistory {
                 if var last = series.periods.last, now < last.end.addingTimeInterval(300),
                    end < last.end.addingTimeInterval(max(3600, (series.windowSeconds ?? 86400) / 2)) {
                     // Same period. Its reset time can wobble a little between readings (some vendors send
-                    // "resets in N seconds"); the latest one stands.
-                    last.peak = max(last.peak, used); last.end = end; last.lastSeen = now
+                    // "resets in N seconds"); the latest one stands. Usage in a period only goes up, so a clear
+                    // drop means the vendor corrected itself (right after a reset Codex can still send last
+                    // week's 100% with the new week's reset time) or reset usage early: start again from it.
+                    last.peak = used < last.peak - 5 ? used : max(last.peak, used); last.end = end; last.lastSeen = now
                     series.periods[series.periods.count - 1] = last
                 } else {
                     series.periods.append(Period(end: end, peak: used, lastSeen: now))
@@ -3148,6 +3152,12 @@ enum SelfTest {
         hstore = UsageHistory.record([hs(35, resetIn: 2 * oneDay + 40, at: t1)], into: hstore, at: t1)   // reset time wobbles by 40s
         let hk = UsageHistory.key("Codex", "Weekly limit")
         check(hk == "codex/Weekly limit" && hstore[hk]?.periods.count == 1 && hstore[hk]?.periods.first?.peak == 35, "history: one period, highest figure \(String(describing: hstore[hk]))")
+        // Last week's 100% sent with the new week's reset time, then the real figure: the 100% doesn't stick.
+        var lag = UsageHistory.record([hs(100, resetIn: oneWeek - 60, at: t0)], into: [:], at: t0)
+        lag = UsageHistory.record([hs(1, resetIn: oneWeek - 360, at: t0.addingTimeInterval(300))], into: lag, at: t0.addingTimeInterval(300))
+        lag = UsageHistory.record([hs(3, resetIn: oneWeek - 660, at: t0.addingTimeInterval(600))], into: lag, at: t0.addingTimeInterval(600))
+        lag = UsageHistory.record([hs(1, resetIn: oneWeek - 960, at: t0.addingTimeInterval(900))], into: lag, at: t0.addingTimeInterval(900))   // rounding jitter
+        check(lag[hk]?.periods.map(\.peak) == [3], "history: a figure carried over a reset is replaced \(String(describing: lag[hk]?.periods.map(\.peak)))")
         // Errors, old figures, assumed resets and short windows record nothing.
         let t2 = t1.addingTimeInterval(3600)
         let ignored = UsageHistory.record([hs(90, resetIn: oneDay, at: t2, error: "HTTP 500"), hs(91, resetIn: oneDay, at: t2, stale: true),

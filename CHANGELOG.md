@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.1
+
+- Fixed: usage history could record a new week at 100% when, right after the
+  reset, the vendor still sent last week's figure with the new week's reset time
+  (seen with Codex). A clear drop within a period now replaces the recorded figure.
+- Muse's row is labelled "Subscription" rather than a cut-off "Subscription win…".
+  Any label too long for its column is shown whole in the row's tooltip.
+
 ## 1.2.0
 
 - Usage history: under each weekly allowance, how high it got in each of the last
