@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.2.2
+
+- Past weeks show from the start: until a week has finished, the row under each
+  allowance says when the first one will show, rather than being missing.
+- Codex's weeks from before Leeway was installed are filled in once from Codex's
+  own logs (`~/.codex/sessions`: only the percentages and reset times are kept).
+  They're marked as from the logs in the tooltip and for agents.
+- With a single past week, the row says what it reached rather than what it
+  "usually" reaches.
+- Fixed: when an allowance was reset early (Codex does after a plan change), the
+  old week was merged into the new one and lost. It's now kept, ending where the
+  new week began.
+
 ## 1.2.1
 
 - Fixed: usage history could record a new week at 100% when, right after the

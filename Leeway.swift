@@ -1476,7 +1476,8 @@ final class UsageRowView: NSView {
 }
 
 /// Under an allowance: how high it got in each of its last few periods, as small bars (the current period, so far,
-/// drawn faintly at the end), and what it usually reaches. Lined up with the usage rows' columns.
+/// drawn hollow at the end), and what it usually reaches. Lined up with the usage rows' columns. Before any period
+/// has finished, it says when the first will show, so it's clear the history is being kept.
 final class HistoryRowView: NSView {
     static let shownPeriods = 6
     let past: [UsageHistory.Period]
@@ -1484,30 +1485,46 @@ final class HistoryRowView: NSView {
     let unit: String
     var average: Double { past.map(\.peak).reduce(0, +) / Double(max(1, past.count)) }
 
-    /// nil when there's no finished period to compare with yet. (A factory: an NSView init that returns nil
-    /// crashes when AppKit tears down the half-made view.)
+    /// nil when nothing has been recorded. (A factory: an NSView init that returns nil crashes when AppKit tears
+    /// down the half-made view.)
     static func make(_ series: UsageHistory.Series?, at now: Date = Date()) -> HistoryRowView? {
         let (p, c) = UsageHistory.split(series, at: now)
-        return p.isEmpty ? nil : HistoryRowView(series, past: p, current: c)
+        return p.isEmpty && c == nil ? nil : HistoryRowView(series, past: p, current: c)
     }
     private init(_ series: UsageHistory.Series?, past p: [UsageHistory.Period], current c: UsageHistory.Period?) {
         past = Array(p.suffix(Self.shownPeriods)); current = c
         unit = UsageHistory.unit(series?.windowSeconds)
         super.init(frame: NSRect(x: 0, y: 0, width: menuWidth, height: 24))
         let df = DateFormatter(); df.setLocalizedDateFormatFromTemplate(unit == "month" ? "MMMd" : "EEEMMMd")
-        var tip = ["How high it got each \(unit), up to when it reset:"]
-        tip += past.map { p in "\(unit.capitalized) to \(df.string(from: p.end)): \(String(format: "%.0f%%", p.peak)) used" + (p.end.timeIntervalSince(p.lastSeen) > (series?.windowSeconds ?? 86400) * 0.15 ? " (last seen \(df.string(from: p.lastSeen)))" : "") }
+        firstShows = past.isEmpty ? current.map { df.string(from: $0.end) } : nil
+        var tip: [String]
+        if let first = firstShows {
+            tip = ["Leeway keeps how high this allowance gets each \(unit) on this Mac.",
+                   "The first \(unit) shows here once it resets, on \(first)."]
+        } else {
+            tip = ["How high it got each \(unit), up to when it reset:"]
+            tip += past.map { p in "\(unit.capitalized) to \(df.string(from: p.end)): \(String(format: "%.0f%%", p.peak)) used"
+                + (p.end.timeIntervalSince(p.lastSeen) > (series?.windowSeconds ?? 86400) * 0.15 ? " (last seen \(df.string(from: p.lastSeen)))" : "")
+                + (p.fromLogs ? " · from Codex's logs" : "") }
+            if past.contains(where: \.fromLogs) { tip.append("Weeks from Codex's logs show its figure at the last Codex session that week, so they can be low.") }
+        }
         if let c = current { tip.append("This \(unit) so far: \(String(format: "%.0f%%", c.peak)) used") }
         toolTip = tip.joined(separator: "\n")
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
-        setAccessibilityLabel("\(label): usually reaches \(String(format: "%.0f", average)) percent used. " + past.map { String(format: "%.0f", $0.peak) }.joined(separator: ", "))
+        setAccessibilityLabel(firstShows != nil ? "\(label): \(summary)"
+            : "\(label): \(summary). " + past.map { String(format: "%.0f percent", $0.peak) }.joined(separator: ", "))
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    var label: String { past.count == 1 ? "Last \(unit)" : "Past \(past.count) \(unit)s" }
+    /// Before any period has finished: the date the current one resets, when the first will show.
+    private(set) var firstShows: String?
+    var label: String { past.isEmpty ? "Past \(unit)s" : past.count == 1 ? "Last \(unit)" : "Past \(past.count) \(unit)s" }
     var summary: String {
+        if let first = firstShows { return "shown from \(first)" }
         let a = average
+        // One period isn't a habit: say what it reached, not what it usually reaches.
+        if past.count == 1 { return showRemaining ? String(format: "had %.0f%% left", max(0, 100 - a)) : String(format: "reached %.0f%%", a) }
         return showRemaining ? String(format: "usually %.0f%% left", max(0, 100 - a)) : String(format: "usually reaches %.0f%%", a)
     }
 
@@ -1517,6 +1534,7 @@ final class HistoryRowView: NSView {
         // One small vertical bar per period in the usage bar's column, each in a full-height track so its height
         // reads as a share of 100%. This period so far is last, hollow. Show Remaining flips them like the bars.
         let area = NSRect(x: rowInset + 133, y: 3, width: 96, height: 18)
+        if firstShows != nil { (summary as NSString).draw(at: NSPoint(x: area.minX, y: 5), withAttributes: dim); return }   // nothing to compare yet
         let slots = Self.shownPeriods + 1, gap: CGFloat = 5
         let bw = (area.width - gap * CGFloat(slots - 1)) / CGFloat(slots)
         let all: [(UsageHistory.Period, Bool)] = past.map { ($0, false) } + (current.map { [($0, true)] } ?? [])
@@ -1539,7 +1557,7 @@ final class HistoryRowView: NSView {
 }
 
 /// One provider's rows in the dropdown: header, a row per window (with its history under an allowance, once
-/// there's a finished period to show), then any warning and note. Shared with the README preview renderer so the
+/// Leeway has recorded it), then any warning and note. Shared with the README preview renderer so the
 /// picture can't drift from the menu.
 func providerRows(_ s: ProviderStatus, history: UsageHistory.Store = [:]) -> [NSView] {
     var rows: [NSView] = [HeaderRowView(s)]
@@ -1722,7 +1740,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         // Start from the last saved figures, so a restart never blanks the menu and a rate limit on the first
         // fetch keeps showing them (marked stale) instead of an error.
         statuses = UsageExport.load()
-        if UsageHistory.enabled { history = UsageHistory.load() }
+        if UsageHistory.enabled { history = UsageHistory.load(); backfillCodexHistory() }
         if !statuses.isEmpty { updateTitle() }
         rebuildMenu()
         // Offline, every tool would fail on its own row; say it once, and refresh as soon as the network is back
@@ -2213,12 +2231,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             guard a.runModal() == .alertFirstButtonReturn else { return }
             UserDefaults.standard.set(true, forKey: "historyOff")
             history = [:]
+            UserDefaults.standard.set(false, forKey: "codexHistoryFilled")
             historyQueue.async { UsageHistory.erase() }
         } else {
             UserDefaults.standard.set(false, forKey: "historyOff")
             history = UsageHistory.load()
+            backfillCodexHistory()
         }
         rebuildMenu()
+    }
+
+    /// Once: fills in Codex's weeks from before Leeway was recording, from Codex's own logs, off the main thread.
+    func backfillCodexHistory() {
+        guard UsageHistory.enabled, !UserDefaults.standard.bool(forKey: "codexHistoryFilled") else { return }
+        historyQueue.async {
+            let weeks = UsageHistory.codexWeeks(UsageHistory.codexLogReadings())
+            DispatchQueue.main.async {
+                guard UsageHistory.enabled else { return }
+                UserDefaults.standard.set(true, forKey: "codexHistoryFilled")
+                self.history = UsageHistory.backfill(weeks, key: UsageHistory.key("Codex", "Weekly limit"), into: self.history)
+                let h = self.history
+                self.historyQueue.async { UsageHistory.save(h) }
+                self.rebuildMenu()
+            }
+        }
     }
 
     @objc func toggleRemaining() {
@@ -2391,7 +2427,8 @@ if let i = CommandLine.arguments.firstIndex(of: "--render-preview"), i + 1 < Com
         return (UsageHistory.key(name, label), UsageHistory.Series(windowSeconds: oneWeek, periods: ps + [.init(end: end, peak: current, lastSeen: Date())]))
     }
     let demoHistory = Dictionary(uniqueKeysWithValues: [past("Claude", "Weekly (all)", [58, 71, 64, 88, 52, 67], current: 46, resetIn: 2.6),
-                                                        past("Codex", "Weekly limit", [22, 35, 41], current: 31, resetIn: 4.2)])
+                                                        past("Codex", "Weekly limit", [22, 35, 41], current: 31, resetIn: 4.2),
+                                                        past("Grok", "Weekly limit", [], current: 12, resetIn: 5.1)])
     let history = CommandLine.arguments.contains("--live") ? UsageHistory.load() : demoHistory
     let dark = CommandLine.arguments.contains("--dark")
     let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
@@ -2569,6 +2606,8 @@ enum UsageHistory {
         var end: Date          // when the period resets
         var peak: Double       // the highest figure seen in it
         var lastSeen: Date     // the last reading in it: well before `end` means the period's close was missed
+        var fromLogs = false   // filled in from the tool's own logs (Codex's) rather than recorded by Leeway
+        var endJumped = false  // in memory only: its reset time jumped during it (see `record`)
     }
     struct Series: Equatable {
         var windowSeconds: TimeInterval?
@@ -2593,17 +2632,35 @@ enum UsageHistory {
                 var series = out[k] ?? Series(windowSeconds: w.windowSeconds, periods: [])
                 if let len = w.windowSeconds { series.windowSeconds = len }
                 let used = max(0, min(100, w.usedPercent))
-                if var last = series.periods.last, now < last.end.addingTimeInterval(300),
-                   end < last.end.addingTimeInterval(max(3600, (series.windowSeconds ?? 86400) / 2)) {
-                    // Same period. Its reset time can wobble a little between readings (some vendors send
-                    // "resets in N seconds"); the latest one stands. Usage in a period only goes up, so a clear
-                    // drop means the vendor corrected itself (right after a reset Codex can still send last
-                    // week's 100% with the new week's reset time) or reset usage early: start again from it.
-                    last.peak = used < last.peak - 5 ? used : max(last.peak, used); last.end = end; last.lastSeen = now
-                    series.periods[series.periods.count - 1] = last
-                } else {
+                let len = series.windowSeconds ?? 86400
+                // Ends the last period where the new one began, if it hadn't reached its reset time yet (the
+                // allowance was reset early, after a plan change say), so it counts as finished.
+                func startNew() {
+                    if var last = series.periods.last, last.end > now {
+                        last.end = max(last.lastSeen, min(last.end, end.addingTimeInterval(-len))); last.endJumped = false
+                        series.periods[series.periods.count - 1] = last
+                    }
                     series.periods.append(Period(end: end, peak: used, lastSeen: now))
                     if series.periods.count > maxPeriods { series.periods.removeFirst(series.periods.count - maxPeriods) }
+                }
+                if var last = series.periods.last, now < last.end.addingTimeInterval(300),
+                   end < last.end.addingTimeInterval(max(3600, len / 2)) {
+                    // Same period, as far as the reset time goes: it can wobble or slide between readings (some
+                    // vendors send "resets in N seconds"), and the latest one stands. Usage in a period only goes
+                    // up, so a clear drop means the vendor reset it early or corrected itself. If the reset time
+                    // also jumped (now or earlier in this period), a new period began there: Codex resets the week
+                    // early after a plan change, and for a few minutes can still send the old week's figure with
+                    // the new week's reset time. Otherwise it's a correction: start again from the new figure.
+                    let jumped = abs(end.timeIntervalSince(last.end)) > max(3600, len / 10)
+                    if used < last.peak - 5 && (jumped || last.endJumped) {
+                        startNew()
+                    } else {
+                        last.peak = used < last.peak - 5 ? used : max(last.peak, used); last.end = end; last.lastSeen = now
+                        last.endJumped = last.endJumped || jumped
+                        series.periods[series.periods.count - 1] = last
+                    }
+                } else {
+                    startNew()
                 }
                 out[k] = series
             }
@@ -2633,7 +2690,7 @@ enum UsageHistory {
         return ws.compactMapValues { w in
             let ps = (w["periods"] as? [[String: Any]] ?? []).compactMap { p -> Period? in
                 guard let e = iso(p["resets_at"] as? String), let peak = p["peak_used_percent"] as? Double else { return nil }
-                return Period(end: e, peak: peak, lastSeen: iso(p["last_seen_at"] as? String) ?? e)
+                return Period(end: e, peak: peak, lastSeen: iso(p["last_seen_at"] as? String) ?? e, fromLogs: p["source"] as? String == "codex_logs")
             }
             return ps.isEmpty ? nil : Series(windowSeconds: w["window_seconds"] as? Double, periods: ps)
         }
@@ -2641,7 +2698,11 @@ enum UsageHistory {
     static func fileObject(_ store: Store) -> [String: Any] {
         ["version": 1, "windows": store.mapValues { s -> [String: Any] in
             ["window_seconds": s.windowSeconds.map { Int($0) } as Any? ?? NSNull(),
-             "periods": s.periods.map { ["resets_at": UsageExport.isoString($0.end), "peak_used_percent": UsageExport.round1($0.peak), "last_seen_at": UsageExport.isoString($0.lastSeen)] }]
+             "periods": s.periods.map { p -> [String: Any] in
+                 var o: [String: Any] = ["resets_at": UsageExport.isoString(p.end), "peak_used_percent": UsageExport.round1(p.peak), "last_seen_at": UsageExport.isoString(p.lastSeen)]
+                 if p.fromLogs { o["source"] = "codex_logs" }
+                 return o
+             }]
         }]
     }
     static func save(_ store: Store, to url: URL = url) {
@@ -2651,6 +2712,85 @@ enum UsageHistory {
         } catch {}
     }
     static func erase() { try? FileManager.default.removeItem(at: url) }
+
+    // MARK: Codex's earlier weeks, from its own logs
+
+    /// Codex writes the account's rate limits into its session logs (~/.codex/sessions) as it works, so the weeks
+    /// before Leeway was installed can be filled in. One JSON line in, its weekly reading out; only the numbers
+    /// are used. Older Codex versions sent "resets in N seconds" instead of a reset time.
+    static func codexWeeklyReading(_ line: Data) -> (end: Date, used: Double, at: Date)? {
+        guard let o = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
+              let rl = (o["payload"] as? [String: Any])?["rate_limits"] as? [String: Any],
+              let at = iso(o["timestamp"] as? String) else { return nil }
+        for name in ["primary", "secondary"] {
+            guard let w = rl[name] as? [String: Any], (w["window_minutes"] as? Double).map({ abs($0 * 60 - oneWeek) < 3600 }) == true,
+                  let used = w["used_percent"] as? Double else { continue }
+            if let r = w["resets_at"] as? Double { return (Date(timeIntervalSince1970: r), used, at) }
+            if let r = w["resets_in_seconds"] as? Double { return (at.addingTimeInterval(r), used, at) }
+        }
+        return nil
+    }
+
+    /// Readings to finished-or-not weeks: one per reset time (within five minutes, which wobbles), its highest
+    /// figure. A week that was reset early (its reset time is after the next week began) ends where the next began.
+    static func codexWeeks(_ readings: [(end: Date, used: Double, at: Date)]) -> [Period] {
+        var weeks: [Period] = []
+        for r in readings.sorted(by: { $0.end < $1.end }) {
+            if var w = weeks.last, r.end.timeIntervalSince(w.end) <= 300 {
+                w.peak = max(w.peak, max(0, min(100, r.used))); w.lastSeen = max(w.lastSeen, r.at); w.end = r.end
+                weeks[weeks.count - 1] = w
+            } else {
+                weeks.append(Period(end: r.end, peak: max(0, min(100, r.used)), lastSeen: r.at, fromLogs: true))
+            }
+        }
+        for i in weeks.indices.dropLast() {
+            weeks[i].end = max(weeks[i].lastSeen, min(weeks[i].end, weeks[i + 1].end.addingTimeInterval(-oneWeek)))
+        }
+        return weeks
+    }
+
+    /// Adds the finished weeks from Codex's logs that come before what Leeway recorded itself; never changes those.
+    static func backfill(_ weeks: [Period], key k: String, into store: Store, at now: Date = Date()) -> Store {
+        var out = store
+        var series = out[k] ?? Series(windowSeconds: oneWeek, periods: [])
+        guard series.windowSeconds.map({ abs($0 - oneWeek) < oneDay }) ?? true else { return store }
+        let start = series.periods.first.map { $0.end.addingTimeInterval(-oneWeek) }
+        let earlier = weeks.compactMap { w -> Period? in
+            var w = w
+            if let s = start { w.end = max(w.lastSeen, min(w.end, s)) }
+            // Seen in the logs after Leeway's own record began: the same week, which Leeway has already.
+            let fits = w.end <= now && w.end > now.addingTimeInterval(-Double(maxPeriods) * oneWeek)
+                && (start.map { w.lastSeen <= $0.addingTimeInterval(300) } ?? true)
+            return fits ? w : nil
+        }
+        guard !earlier.isEmpty else { return store }
+        series.windowSeconds = oneWeek
+        series.periods = Array((earlier + series.periods).suffix(maxPeriods))
+        out[k] = series
+        return out
+    }
+
+    /// Reads the weekly figures out of Codex's logs from the last 26 weeks. They can run to gigabytes, so each file
+    /// is mapped rather than read, and only the lines that mention rate limits are parsed.
+    static func codexLogReadings(dir: String = home(".codex/sessions"), at now: Date = Date()) -> [(end: Date, used: Double, at: Date)] {
+        let fm = FileManager.default
+        guard let files = fm.enumerator(at: URL(fileURLWithPath: dir), includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) else { return [] }
+        let since = now.addingTimeInterval(-Double(maxPeriods) * oneWeek)
+        let needle = Data("\"rate_limits\"".utf8), newline = Data([10])
+        var out: [(end: Date, used: Double, at: Date)] = []
+        for case let f as URL in files where f.pathExtension == "jsonl" {
+            guard ((try? f.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast) > since,
+                  let d = try? Data(contentsOf: f, options: .alwaysMapped) else { continue }
+            var from = d.startIndex
+            while let hit = d.range(of: needle, in: from..<d.endIndex) {
+                let lineStart = d.range(of: newline, options: .backwards, in: d.startIndex..<hit.lowerBound)?.upperBound ?? d.startIndex
+                let lineEnd = d.range(of: newline, in: hit.upperBound..<d.endIndex)?.lowerBound ?? d.endIndex
+                if lineEnd - lineStart < 65536, let r = codexWeeklyReading(d.subdata(in: lineStart..<lineEnd)) { out.append(r) }
+                from = lineEnd
+            }
+        }
+        return out
+    }
 
     /// What agents get: per allowance, its finished periods' peaks and the current one so far.
     static func agentObject(_ store: Store, enabled: Bool = UsageHistory.enabled, at now: Date = Date()) -> [String: Any] {
@@ -2663,7 +2803,8 @@ enum UsageHistory {
                     "average_peak_percent": avg.map(UsageExport.round1) as Any? ?? NSNull(),
                     "periods": (past + [current].compactMap { $0 }).map { p -> [String: Any] in
                         ["resets_at": UsageExport.isoString(p.end), "peak_used_percent": UsageExport.round1(p.peak),
-                         "last_seen_at": UsageExport.isoString(p.lastSeen), "finished": p.end <= now] }]
+                         "last_seen_at": UsageExport.isoString(p.lastSeen), "finished": p.end <= now,
+                         "source": p.fromLogs ? "codex_logs" : "leeway"] }]
         }
         let note: Any = !enabled ? "Usage history is turned off in Leeway's Settings." as Any
             : windows.isEmpty ? "No history yet. The menu bar app records each allowance's peak while it runs." as Any : NSNull()
@@ -2688,7 +2829,7 @@ enum MCPServer {
          "annotations": ["readOnlyHint": true, "openWorldHint": false]],
         ["name": "get_usage_history",
          "title": "AI tool usage history",
-         "description": "How high each AI tool's allowance got in each of its recent periods (weeks, days or months), up to the last 26, plus the current period so far and the average peak. Recorded on this Mac by the Leeway menu bar app while it runs; useful for judging whether this week's usage is unusual or how much headroom is typical.",
+         "description": "How high each AI tool's allowance got in each of its recent periods (weeks, days or months), up to the last 26, plus the current period so far and the average peak. Recorded on this Mac by the Leeway menu bar app while it runs; Codex's weeks from before that come from Codex's own logs (source codex_logs). Useful for judging whether this week's usage is unusual or how much headroom is typical.",
          "inputSchema": ["type": "object", "properties": ["provider": ["type": "string", "description": "Optional provider id or name, e.g. claude, codex, gemini, grok, grok-bot, muse."]], "additionalProperties": false],
          "annotations": ["readOnlyHint": true, "openWorldHint": false]],
     ]
@@ -3158,6 +3299,18 @@ enum SelfTest {
         lag = UsageHistory.record([hs(3, resetIn: oneWeek - 660, at: t0.addingTimeInterval(600))], into: lag, at: t0.addingTimeInterval(600))
         lag = UsageHistory.record([hs(1, resetIn: oneWeek - 960, at: t0.addingTimeInterval(900))], into: lag, at: t0.addingTimeInterval(900))   // rounding jitter
         check(lag[hk]?.periods.map(\.peak) == [3], "history: a figure carried over a reset is replaced \(String(describing: lag[hk]?.periods.map(\.peak)))")
+        // Reset early (a plan change), with the old week's figure sent once with the new reset time: the old week
+        // is kept, ending where the new one began, and the new week starts from its real figure.
+        var early = UsageHistory.record([hs(99, resetIn: 4 * oneDay, at: t0)], into: [:], at: t0)
+        let te = t0.addingTimeInterval(7200), newEnd = te.addingTimeInterval(oneWeek)
+        early = UsageHistory.record([hs(100, resetIn: oneWeek, at: te)], into: early, at: te)
+        early = UsageHistory.record([hs(1, resetIn: newEnd.timeIntervalSince(te.addingTimeInterval(300)), at: te.addingTimeInterval(300))], into: early, at: te.addingTimeInterval(300))
+        let (epast, ecur) = UsageHistory.split(early[hk], at: te.addingTimeInterval(300))
+        check(epast.map(\.peak) == [100] && epast.first.map { abs($0.end.timeIntervalSince(te)) < 1 } == true && ecur?.peak == 1 && ecur?.end == newEnd,
+              "history: an early reset keeps the old week \(String(describing: early[hk]?.periods))")
+        var early2 = UsageHistory.record([hs(99, resetIn: 4 * oneDay, at: t0)], into: [:], at: t0)
+        early2 = UsageHistory.record([hs(2, resetIn: oneWeek, at: te)], into: early2, at: te)   // same, in one reading
+        check(UsageHistory.split(early2[hk], at: te).past.map(\.peak) == [99] && early2[hk]?.periods.last?.peak == 2, "history: an early reset in one reading")
         // Errors, old figures, assumed resets and short windows record nothing.
         let t2 = t1.addingTimeInterval(3600)
         let ignored = UsageHistory.record([hs(90, resetIn: oneDay, at: t2, error: "HTTP 500"), hs(91, resetIn: oneDay, at: t2, stale: true),
@@ -3193,8 +3346,42 @@ enum SelfTest {
         check(((hcall(["provider": "codex"])?["structuredContent"] as? [String: Any])?["windows"] as? [Any])?.count == 1
               && ((hcall(["provider": "claude"])?["structuredContent"] as? [String: Any])?["windows"] as? [Any])?.count == 0, "mcp get_usage_history filters by provider")
         check(hcall(["provider": "nope"])?["isError"] as? Bool == true && hcall(["provider": 3])?["isError"] as? Bool == true, "mcp get_usage_history rejects unknown or mistyped providers")
-        // The row: only once a period has finished; under the tool-wide allowance, not a per-model one.
-        check(HistoryRowView.make(UsageHistory.Series(windowSeconds: oneWeek, periods: [.init(end: Date().addingTimeInterval(3600), peak: 9, lastSeen: Date())])) == nil, "no history row before a period has finished")
+        // Codex's earlier weeks from its logs: weekly readings only, grouped by reset time, a week reset early ends
+        // where the next began, and only weeks before what Leeway recorded are added.
+        func clog(_ ts: String, _ used: Double, _ resets: Double, minutes: Int = 10080, slot: String = "primary") -> Data {
+            Data(#"{"timestamp":"\#(ts)","type":"event_msg","payload":{"type":"token_count","rate_limits":{"\#(slot)":{"used_percent":\#(used),"window_minutes":\#(minutes),"resets_at":\#(Int(resets))}}}}"#.utf8)
+        }
+        let w1 = 1_900_000_000.0, w2 = w1 + 5 * oneDay   // the second week's reset is 5 days later: reset early
+        let creadings = [clog("2030-03-10T10:00:00Z", 30, w1), clog("2030-03-11T10:00:00Z", 72, w1 + 1), clog("2030-03-11T11:00:00Z", 80, w1, minutes: 300),
+                         clog("2030-03-16T10:00:00Z", 10, w2, slot: "secondary"), clog("2030-03-18T10:00:00Z", 44, w2), Data("not json".utf8)].compactMap(UsageHistory.codexWeeklyReading)
+        let cweeks = UsageHistory.codexWeeks(creadings)
+        check(creadings.count == 4 && cweeks.map(\.peak) == [72, 44] && cweeks[0].end == Date(timeIntervalSince1970: w2 - oneWeek) && cweeks.allSatisfy(\.fromLogs),
+              "codex log weeks \(cweeks)")
+        let cnow = Date(timeIntervalSince1970: w2 + oneDay)
+        let filled = UsageHistory.backfill(cweeks, key: hk, into: [:], at: cnow)
+        check(filled[hk]?.periods.map(\.peak) == [72, 44] && filled[hk]?.windowSeconds == oneWeek, "codex weeks fill an empty history")
+        let recorded = UsageHistory.record([hs(5, resetIn: oneWeek - 3600, at: cnow)], into: [:], at: cnow)   // Leeway's own week began after w2
+        check(UsageHistory.backfill(cweeks, key: hk, into: recorded, at: cnow)[hk]?.periods.map(\.peak) == [72, 44, 5], "codex weeks go before Leeway's own")
+        let mid = UsageHistory.record([hs(50, resetIn: oneDay, at: Date(timeIntervalSince1970: w2 - oneDay))], into: [:], at: Date(timeIntervalSince1970: w2 - oneDay))   // Leeway saw the second week itself
+        check(UsageHistory.backfill(cweeks, key: hk, into: mid, at: cnow)[hk]?.periods.map(\.peak) == [72, 50], "codex weeks never overlap Leeway's own")
+        let ctmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("leeway-selftest-c-\(getpid())")
+        try? FileManager.default.createDirectory(at: ctmp.appendingPathComponent("2030/03/11"), withIntermediateDirectories: true)
+        try? (Data("{}\n".utf8) + clog("2030-03-11T10:00:00Z", 72, w1) + Data("\n{\"other\":1}\n".utf8) + clog("2030-03-18T10:00:00Z", 44, w2)).write(to: ctmp.appendingPathComponent("2030/03/11/rollout-x.jsonl"))
+        let fromFiles = UsageHistory.codexLogReadings(dir: ctmp.path, at: Date())
+        try? FileManager.default.removeItem(at: ctmp)
+        check(fromFiles.map(\.used).sorted() == [44, 72], "codex log files are read \(fromFiles.map(\.used))")
+        UsageHistory.save(filled, to: htmp)
+        check(UsageHistory.load(from: htmp)[hk]?.periods.allSatisfy(\.fromLogs) == true, "weeks from Codex's logs stay marked")
+        try? FileManager.default.removeItem(at: htmp)
+
+        // The row: once something's recorded, saying when the first period shows until one has finished; under the
+        // tool-wide allowance, not a per-model one.
+        let hfirst = HistoryRowView.make(UsageHistory.Series(windowSeconds: oneWeek, periods: [.init(end: Date().addingTimeInterval(3600), peak: 9, lastSeen: Date())]))
+        check(hfirst?.label == "Past weeks" && hfirst?.summary.hasPrefix("shown from ") == true, "history row before a week has finished \(hfirst?.summary ?? "nil")")
+        check(HistoryRowView.make(UsageHistory.Series(windowSeconds: oneWeek, periods: [])) == nil && HistoryRowView.make(nil) == nil, "no history row with nothing recorded")
+        let hone = HistoryRowView.make(UsageHistory.Series(windowSeconds: oneWeek, periods: [.init(end: Date().addingTimeInterval(-60), peak: 79, lastSeen: Date().addingTimeInterval(-120)),
+                                                                                            .init(end: Date().addingTimeInterval(oneWeek), peak: 0, lastSeen: Date())]))
+        check(hone?.label == "Last week" && hone?.summary == (showRemaining ? "had 21% left" : "reached 79%"), "one past week isn't 'usually' \(hone?.summary ?? "nil")")
         let hnow = Date()
         let hser = UsageHistory.Series(windowSeconds: oneWeek, periods: [.init(end: hnow.addingTimeInterval(-oneWeek), peak: 60, lastSeen: hnow.addingTimeInterval(-oneWeek)),
                                                                         .init(end: hnow.addingTimeInterval(-60), peak: 80, lastSeen: hnow.addingTimeInterval(-120)),

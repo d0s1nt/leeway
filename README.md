@@ -63,7 +63,7 @@ notarized. Upgrading quits Leeway; open it again from Applications.
 Releases are built by GitHub Actions from the tagged commit, with a signed build
 provenance attestation. With the GitHub CLI:
 
-    gh attestation verify Leeway-1.2.1.dmg --repo d0s1nt/leeway
+    gh attestation verify Leeway-1.2.2.dmg --repo d0s1nt/leeway
 
 `SHA256SUMS.txt` on each release lists the checksums.
 </details>
@@ -120,11 +120,14 @@ your Mac's settings.
 - **Grok Bot's figures** are the ones the Grok Bot app saved on its last check;
   Leeway can't ask for new ones. When they're over 15 minutes old the row says when
   Grok Bot last checked, and while Grok Bot is closed, clicking the row opens it.
-- **Past weeks** sit under each weekly allowance once Leeway has seen a week
-  through: a small bar for how high it got each week (up to six), this week so far
-  as an outline, and what it usually reaches. Daily and monthly allowances get the
-  same, by day or month. Hover it for the dates. The record stays on your Mac
-  (below) and builds up while Leeway runs; turn it off in Settings.
+- **Past weeks** sit under each weekly allowance: a small bar for how high it got
+  each week (up to six), this week so far as an outline, and what it usually
+  reaches (or, with one week, what it reached). Until a week has finished, the row
+  says when the first will show. Daily and monthly allowances get the same, by day
+  or month. Hover it for the dates. The record stays on your Mac (below) and builds
+  up while Leeway runs; turn it off in Settings. Codex's weeks from before Leeway
+  was installed are filled in once from Codex's own logs, so they show straight
+  away; those weeks show Codex's figure at its last session that week.
 - **The keyboard** works too: the arrow keys move through rows that open something,
   and Return opens one.
 
@@ -163,7 +166,8 @@ server with three read-only tools:
   26 weeks (or days, or months), the current one so far, and the average peak, so an
   agent can tell whether this week is unusual. Optionally one provider. It's what the
   app recorded while running (`last_seen_at` says whether it saw a period through),
-  and empty when Usage History is off.
+  plus Codex's earlier weeks from its logs (`source: "codex_logs"`), and empty when
+  Usage History is off.
 
 The reply carries `schema_version` (now 1). It only changes if a field is removed
 or changes meaning; new fields can be added without it. Agents never see your
@@ -205,7 +209,9 @@ By default the app only reads. Specifically:
 
 - **Claude:** the `Claude Code-credentials` keychain item, then `api.anthropic.com/api/oauth/usage`.
   macOS may ask whether to allow this; Allow, or Deny if you don't want the Claude row.
-- **Codex:** `~/.codex/auth.json`, then `chatgpt.com/backend-api/wham/usage`.
+- **Codex:** `~/.codex/auth.json`, then `chatgpt.com/backend-api/wham/usage`. Once,
+  for past weeks, the lines in `~/.codex/sessions` that report rate limits; only
+  their percentages and reset times are kept.
 - **Gemini:** `~/.gemini/oauth_creds.json`, then Google's Code Assist quota endpoints.
 - **Grok Build:** nothing directly. It runs `grok agent stdio` and asks the agent for
   billing, so the CLI handles its own sign-in.
