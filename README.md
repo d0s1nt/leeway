@@ -65,7 +65,7 @@ notarized. Upgrading quits Leeway; open it again from Applications.
 Releases are built by GitHub Actions from the tagged commit, with a signed build
 provenance attestation. With the GitHub CLI:
 
-    gh attestation verify Leeway-1.3.0.dmg --repo d0s1nt/leeway
+    gh attestation verify Leeway-1.4.0.dmg --repo d0s1nt/leeway
 
 `SHA256SUMS.txt` on each release lists the checksums.
 </details>
@@ -88,7 +88,10 @@ filled the same way as the dropdown's bars, turning orange then red near a limit
 Next to it is the tool to use next: one that can take work right now, with the most
 room, for example its logo and "20% used", or "80% left" with Show Remaining on. If
 every tool is full it says when the first one is back. An orange "!" means a tool
-needs attention. Turn off Settings › Compact Menu Bar to see every tool's figure.
+needs attention. Settings › Menu Bar Shows changes the figure: the next tool to use
+(the default), the fullest tool, the average of every tool's figure ("32% avg used",
+plus "· 1 full" if one is full, since an average would hide it), one tool you
+choose, or every tool. Hover the menu bar to see which tool the figure is and why.
 
 Click it for every provider, each limit window and when it resets. Click a provider's
 name to open its usage page; hover it to see which account is signed in. Tools still
@@ -124,8 +127,9 @@ your Mac's settings.
   Grok Bot last checked, and while Grok Bot is closed, clicking the row opens it.
 - **Past weeks** sit under each weekly allowance: a small bar for how high it got
   each week (up to six), this week so far as an outline, and what it usually
-  reaches (or, with one week, what it reached). Until a week has finished, the row
-  says when the first will show. Daily and monthly allowances get the same, by day
+  reaches (or, with one week, what it reached). Until a tool has a finished week,
+  one line at the bottom of the menu says past weeks appear after its weekly reset.
+  Daily and monthly allowances get the same, by day
   or month. Hover it for the dates. The record stays on your Mac (below) and builds
   up while Leeway runs; turn it off in Settings. Codex's weeks from before Leeway
   was installed are filled in once from Codex's own logs, so they show straight
@@ -138,7 +142,7 @@ your Mac's settings.
 | Refresh Now | Fetches every provider again; shows when it last did. Greyed out while offline |
 | Settings › Tools | A tick for each AI tool. Untick one and Leeway stops checking it: it doesn't read its sign-in or ask its service, doesn't show it, and tells agents it's turned off |
 | Settings › Launch at Login | Starts at login, and relaunches Leeway if it ever crashes |
-| Settings › Compact Menu Bar | On by default: the tool with the most left. Off: every tool's figure |
+| Settings › Menu Bar Shows | Next Tool to Use (default), Fullest Tool, Average, Every Tool, or one tool you choose |
 | Settings › Show Remaining | Counts down what's left, like the vendors' own screens |
 | Settings › Usage History | On by default. Records how high each allowance gets each week (or day, or month), to show under it. Turning it off deletes the record |
 | Settings › Limit Alerts | Off by default. Notifications when a tool passes 90%, fills up, comes back, or starts spending on-demand money |
@@ -220,8 +224,9 @@ By default the app only reads. Specifically:
 - **Antigravity:** nothing directly. It runs `agy -p /usage`, the CLI's own usage
   command, which answers without a model call or a conversation; the CLI handles its
   own sign-in. At most every 15 minutes (Refresh Now asks again), with the CLI's
-  log sent to `/dev/null` so no log files pile up. Its "Claude" limits cover the
-  Claude and GPT models group.
+  log sent to `/dev/null` so no log files pile up. Its "Claude/GPT" rows are
+  Antigravity's own allowance for the Claude and GPT models you can use inside it,
+  separate from your Claude plan.
 - **Grok Build:** nothing directly. It runs `grok agent stdio` and asks the agent for
   billing, so the CLI handles its own sign-in.
 - **Grok Bot:** the reading the app already cached in `~/Library/Application Support/Grok Bot/`.

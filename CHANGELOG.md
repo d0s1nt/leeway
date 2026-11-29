@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.4.0
+
+- Settings › Menu Bar Shows: the next tool to use (as before), the fullest tool, the
+  average of every tool's figure, one tool you choose, or every tool. The average
+  names any full tool beside it ("· 1 full"), since an average would hide it.
+  Hovering the menu bar says which tool the figure is and why. It replaces the
+  Compact Menu Bar setting, which is kept as the choice between one figure and
+  every tool.
+- Antigravity's second group is labelled "Claude/GPT" rather than "Claude", so it
+  isn't mistaken for your Claude plan; hovering a row names its model group.
+- Before a tool's first week has finished, one line at the bottom of the menu says
+  when past weeks appear, rather than a "shown from" row under each tool.
+
 ## 1.3.0
 
 - Antigravity: weekly and 5-hour limits for its Gemini models and for its Claude

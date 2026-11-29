@@ -945,9 +945,9 @@ struct AntigravityProvider: Provider {
         }
         for g in groups ?? [] {
             let full = g["name"] as? String ?? "Models"
-            // Short enough for the row: "Gemini Models" → Gemini, "Claude and GPT models" → Claude (the tooltip-free
-            // column fits about 15 characters); agents get the full group name.
-            let shortName = full.split(separator: " ").first.map(String.init) ?? full
+            // Short enough for the row's label column: "Gemini Models" → Gemini, "Claude and GPT models" → Claude/GPT
+            // (not plain "Claude", which reads as your Claude plan). Agents and the row's tooltip get the full name.
+            let shortName = full.contains("Claude") || full.contains("GPT") ? "Claude/GPT" : full.split(separator: " ").first.map(String.init) ?? full
             for bk in g["buckets"] as? [[String: Any]] ?? [] {
                 let window = bk["window"] as? String ?? ""
                 let (label, kind, len): (String, UsageWindow.Kind, TimeInterval)
@@ -1504,7 +1504,8 @@ final class UsageRowView: NSView {
         super.init(frame: NSRect(x: 0, y: 0, width: menuWidth, height: 24))
         var tip: [String] = []
         // A label too long for its column is cut short when drawn; the tooltip has it whole.
-        if NSAttributedString(string: w.label, attributes: [.font: NSFont.systemFont(ofSize: 12)]).size().width > 108 { tip.append(w.label) }
+        if NSAttributedString(string: w.label, attributes: [.font: NSFont.systemFont(ofSize: 12)]).size().width > 112 { tip.append(w.label) }
+        if let g = w.group { tip.append("For \(g)") }
         if let r = w.resetsAt { tip.append("Resets \(absolute(r))") }
         if w.assumedReset { tip.append("Its reset time has passed since this reading; the next refresh brings the new figure") }
         if let e = w.elapsed(), w.kind != .spend {
@@ -1537,9 +1538,9 @@ final class UsageRowView: NSView {
         // Columns: label | bar | percentage (right-aligned) | reset (right-aligned). Fixed, so nothing collides.
         let para = NSMutableParagraphStyle(); para.lineBreakMode = .byTruncatingTail
         var labelAttrs = label; labelAttrs[.paragraphStyle] = para
-        (usage.label as NSString).draw(in: NSRect(x: rowInset + 21, y: 4, width: 108, height: 16), withAttributes: labelAttrs)
+        (usage.label as NSString).draw(in: NSRect(x: rowInset + 21, y: 4, width: 112, height: 16), withAttributes: labelAttrs)
 
-        let barRect = NSRect(x: rowInset + 133, y: 9, width: 96, height: 6)
+        let barRect = NSRect(x: rowInset + 139, y: 9, width: 90, height: 6)
         (showRemaining && usage.isFull ? NSColor.systemRed.withAlphaComponent(0.3) : NSColor.labelColor.withAlphaComponent(0.12)).setFill()
         NSBezierPath(roundedRect: barRect, xRadius: 3, yRadius: 3).fill()
         let pct = max(0, min(100, usage.usedPercent))
@@ -1636,7 +1637,7 @@ final class HistoryRowView: NSView {
         (label as NSString).draw(at: NSPoint(x: rowInset + 21, y: 5), withAttributes: dim)
         // One small vertical bar per period in the usage bar's column, each in a full-height track so its height
         // reads as a share of 100%. This period so far is last, hollow. Show Remaining flips them like the bars.
-        let area = NSRect(x: rowInset + 133, y: 3, width: 96, height: 18)
+        let area = NSRect(x: rowInset + 139, y: 3, width: 90, height: 18)
         if firstShows != nil { (summary as NSString).draw(at: NSPoint(x: area.minX, y: 5), withAttributes: dim); return }   // nothing to compare yet
         let slots = Self.shownPeriods + 1, gap: CGFloat = 5
         let bw = (area.width - gap * CGFloat(slots - 1)) / CGFloat(slots)
@@ -1662,15 +1663,28 @@ final class HistoryRowView: NSView {
 /// One provider's rows in the dropdown: header, a row per window (with its history under an allowance, once
 /// Leeway has recorded it), then any warning and note. Shared with the README preview renderer so the
 /// picture can't drift from the menu.
-func providerRows(_ s: ProviderStatus, history: UsageHistory.Store = [:]) -> [NSView] {
+/// The allowances whose history shows: the tool-wide ones; with only per-model ones (Gemini), the most-used one.
+func historyLabels(_ s: ProviderStatus) -> [String] {
+    let wide = s.windows.filter { $0.headline && !$0.scoped }
+    return wide.isEmpty ? s.headlineWindows.max { $0.usedPercent < $1.usedPercent }.map { [$0.label] } ?? [] : wide.map(\.label)
+}
+
+/// Whether any of these tools is recording history but has no finished week to show yet: the menu then says once,
+/// at the bottom, when past weeks appear, rather than a row under each tool.
+func historyAwaited(_ statuses: [ProviderStatus], history: UsageHistory.Store) -> Bool {
+    statuses.contains { s in historyLabels(s).contains { HistoryRowView.make(history[UsageHistory.key(s.name, $0)])?.firstShows != nil } }
+}
+
+/// `firstWeekRows`: also the "shown from" row under an allowance with no finished week yet (normally left to the
+/// single line from `historyAwaited`).
+func providerRows(_ s: ProviderStatus, history: UsageHistory.Store = [:], firstWeekRows: Bool = false) -> [NSView] {
     var rows: [NSView] = [HeaderRowView(s)]
     let capInReserve = s.availability == .available
-    // History goes under the tool-wide allowances; with only per-model ones (Gemini), under the most-used one.
-    let wide = s.windows.filter { $0.headline && !$0.scoped }
-    let withHistory = wide.isEmpty ? s.headlineWindows.max { $0.usedPercent < $1.usedPercent }.map { [$0.label] } ?? [] : wide.map(\.label)
+    let withHistory = historyLabels(s)
     for w in s.windows {
         rows.append(UsageRowView(w, quiet: w.kind == .spend && capInReserve))
-        if withHistory.contains(w.label), let h = HistoryRowView.make(history[UsageHistory.key(s.name, w.label)]) { rows.append(h) }
+        if withHistory.contains(w.label), let h = HistoryRowView.make(history[UsageHistory.key(s.name, w.label)]),
+           firstWeekRows || h.firstShows == nil { rows.append(h) }
     }
     if capInReserve, s.windows.contains(where: { $0.kind == .spend && $0.isFull }) {
         let back = s.headlineWindows.compactMap(\.resetsAt).max().map { " until it resets in \(relative($0))" } ?? ""
@@ -1723,6 +1737,24 @@ final class NoteRowView: LinkRowView {
 /// What sits in the menu bar: a mini bar chart with one bar per tool, filled like the dropdown's bars (used, or left
 /// with Show Remaining), then the tool to use next ("✱ 20% used"). In full mode, every tool's mark and figure instead. The point is what you can
 /// act on: which tools have room, and the best one, rather than the one that's already exhausted.
+/// Settings › Menu Bar Shows, when the menu bar shows one figure: the tool to use next, the fullest one, the
+/// average of all of them, or one tool you choose (by its id, as agents see it).
+enum MenuBarPick: Equatable {
+    case next, fullest, average, tool(String)
+    static let key = "menuBarShows"
+    static var current: MenuBarPick {
+        let v = UserDefaults.standard.string(forKey: key) ?? "next"
+        switch v {
+        case "fullest": return .fullest
+        case "average": return .average
+        default: return v.hasPrefix("tool:") ? .tool(String(v.dropFirst(5))) : .next
+        }
+    }
+    var stored: String {
+        switch self { case .next: return "next"; case .fullest: return "fullest"; case .average: return "average"; case .tool(let id): return "tool:" + id }
+    }
+}
+
 enum MenuBarTitle {
     static func barColor(_ used: Double) -> NSColor { used >= 90 ? .systemRed : used >= 75 ? .systemOrange : .labelColor }
 
@@ -1752,7 +1784,8 @@ enum MenuBarTitle {
         }
     }
 
-    static func make(_ statuses: [ProviderStatus], compact: Bool) -> (image: NSImage, text: NSAttributedString) {
+    /// `reason` says, for the hover text, which tool the single figure is and why it was chosen.
+    static func make(_ statuses: [ProviderStatus], compact: Bool, pick: MenuBarPick = .next) -> (image: NSImage, text: NSAttributedString, reason: String) {
         let live = statuses.filter { $0.missing == nil }
         let withFigures = live.filter { $0.headline != nil }
         let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
@@ -1768,6 +1801,7 @@ enum MenuBarTitle {
                 title.append(NSAttributedString(string: s.short + " ", attributes: [.font: font, .foregroundColor: NSColor.secondaryLabelColor]))
             }
         }
+        var reason = "Every tool's figure"
         if compact {
             // The tool to use next: one that can take work now, free before paid, then the most room. Shown in the
             // same terms as its row in the dropdown (used, or left with Show Remaining), so the two never disagree.
@@ -1780,18 +1814,54 @@ enum MenuBarTitle {
                 return a * 2 + (s.uncertain() ? 1 : 0)
             }
             let ordered = withFigures.sorted { (rank($0), $0.headline ?? 100) < (rank($1), $1.headline ?? 100) }
-            if let best = ordered.first, let u = best.headline {
-                mark(best)
-                if best.error != nil {
+            let working = withFigures.filter { $0.error == nil }
+            func figure(_ u: Double, old: Bool, extra: String = "") {
+                title.append(NSAttributedString(string: String(format: "%.0f%%", shownPercent(u)), attributes: [.font: font, .foregroundColor: barColor(u)]))
+                // Old figures say so, so the pick isn't taken as current.
+                title.append(NSAttributedString(string: " " + extra + percentWord + (old ? " · old" : ""), attributes: [.font: small, .foregroundColor: NSColor.labelColor.withAlphaComponent(0.7)]))
+            }
+            /// One tool's figure; `allFull`: it's the next tool to use and it's blocked, so every tool is.
+            func one(_ s: ProviderStatus, allFull: Bool) {
+                guard let u = s.headline else { return }
+                mark(s)
+                if s.error != nil {
                     title.append(NSAttributedString(string: "needs attention", attributes: [.font: font, .foregroundColor: warningOrange]))
-                } else if case .blocked(let until) = best.availability {
-                    // Everything is full: say when the first tool comes back instead of a useless 100%.
-                    let soonest = withFigures.filter { $0.error == nil }.compactMap(\.blockedUntil).min() ?? until
-                    title.append(NSAttributedString(string: soonest.map(backIn) ?? "all full", attributes: [.font: font, .foregroundColor: NSColor.systemRed]))
+                } else if case .blocked(let until) = s.availability {
+                    // Full: say when it's back instead of a useless 100% (with every tool full, the first one back).
+                    let back = allFull ? (working.compactMap(\.blockedUntil).min() ?? until) : until
+                    title.append(NSAttributedString(string: back.map(backIn) ?? (allFull ? "all full" : "full"), attributes: [.font: font, .foregroundColor: NSColor.systemRed]))
                 } else {
-                    title.append(NSAttributedString(string: String(format: "%.0f%%", shownPercent(u)), attributes: [.font: font, .foregroundColor: barColor(u)]))
-                    // Old figures say so, so the pick isn't taken as current.
-                    title.append(NSAttributedString(string: " " + percentWord + (best.uncertain() ? " · old" : ""), attributes: [.font: small, .foregroundColor: NSColor.labelColor.withAlphaComponent(0.7)]))
+                    figure(u, old: s.uncertain())
+                }
+            }
+            let chosen = { () -> ProviderStatus? in
+                if case .tool(let id) = pick { return withFigures.first { UsageExport.id($0.name) == id } }
+                return nil
+            }()
+            switch pick {
+            case .average where !working.isEmpty:
+                // One figure for everything: the mean of each tool's headline. A full tool would vanish into it, so
+                // it's named alongside.
+                let avg = working.compactMap(\.headline).reduce(0, +) / Double(working.count)
+                // "old" only when every figure is: one tool's old reading (Muse's, say) doesn't make the average old.
+                figure(avg, old: working.allSatisfy { $0.uncertain() }, extra: "avg ")
+                let full = working.filter { if case .blocked = $0.availability { return true }; return false }
+                if !full.isEmpty {
+                    title.append(NSAttributedString(string: " · \(full.count) full", attributes: [.font: small, .foregroundColor: NSColor.systemRed]))
+                }
+                reason = "Average of \(working.count) tools' figures" + (full.isEmpty ? "" : "; full: " + full.map(\.name).joined(separator: ", "))
+            case .fullest where !working.isEmpty:
+                let f = working.max { ($0.headline ?? 0) < ($1.headline ?? 0) }!
+                one(f, allFull: false)
+                reason = "\(f.name), the tool closest to its limit"
+            case .tool where chosen != nil:
+                one(chosen!, allFull: false)
+                reason = "\(chosen!.name), as chosen in Settings › Menu Bar Shows"
+            default:
+                if let best = ordered.first {
+                    one(best, allFull: true)
+                    reason = "\(best.name), the tool to use next (the most room left)"
+                    if case .tool(let id) = pick { reason += "; \(allProviders.first { UsageExport.id($0.name) == id }?.name ?? "the chosen tool") has no figures yet" }
                 }
             }
         } else {
@@ -1808,7 +1878,7 @@ enum MenuBarTitle {
         if live.contains(where: { $0.error != nil }) {
             title.append(NSAttributedString(string: " !", attributes: [.font: font, .foregroundColor: warningOrange]))
         }
-        return (bars(withFigures), title)
+        return (bars(withFigures), title, reason)
     }
 }
 
@@ -1966,14 +2036,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     func updateTitle() {
-        let t = MenuBarTitle.make(statuses, compact: compact)
+        let t = MenuBarTitle.make(statuses, compact: compact, pick: MenuBarPick.current)
         item.button?.image = t.image
         item.button?.imagePosition = .imageLeading
         item.button?.attributedTitle = t.text
         // Spoken and hover text say what each header says: full, paying, stale, needs attention, or the figure.
         let each = statuses.filter { $0.missing == nil }.map { "\($0.name): \(HeaderRowView.state($0).text)" }
         item.button?.setAccessibilityLabel("Leeway. " + each.joined(separator: ", ").replacingOccurrences(of: "%", with: " percent"))
-        item.button?.toolTip = each.joined(separator: "\n")
+        item.button?.toolTip = (["Menu bar: " + t.reason] + each).joined(separator: "\n")
 
         logPlacement()
     }
@@ -2042,6 +2112,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             menu.addItem(.separator())
         }
 
+        if UsageHistory.enabled, historyAwaited(shown, history: history) {
+            let mi = NSMenuItem(); mi.view = NoteRowView("Past weeks appear under each tool after its weekly reset."); menu.addItem(mi)
+            menu.addItem(.separator())
+        }
         // Offline there's nothing to refresh: disabled, and it says why.
         let r = NSMenuItem(title: "Refresh Now", action: online ? #selector(refreshNow) : nil, keyEquivalent: "r")
         r.target = self
@@ -2071,7 +2145,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             settings.addItem(i)
         }
         toggle("Launch at Login", #selector(toggleLogin), LoginAgent.isEnabled, "Starts at login and relaunches automatically if it ever crashes")
-        toggle("Compact Menu Bar", #selector(toggleCompact), compact, "Show only the tool with the most room left, so the item fits beside the notch")
+        let shows = NSMenu(title: "Menu Bar Shows")
+        let pick = MenuBarPick.current
+        func option(_ title: String, _ value: String, _ on: Bool, _ tip: String) {
+            let i = NSMenuItem(title: title, action: #selector(chooseMenuBar(_:)), keyEquivalent: ""); i.target = self
+            i.representedObject = value; i.state = on ? .on : .off; i.toolTip = tip
+            shows.addItem(i)
+        }
+        option("Next Tool to Use", "next", compact && pick == .next, "The tool with the most room that can take work now")
+        option("Fullest Tool", "fullest", compact && pick == .fullest, "The tool closest to its limit")
+        option("Average", "average", compact && pick == .average, "One figure: the average of every tool's, with any full tool counted alongside")
+        option("Every Tool", "every", !compact, "Each tool's mark and figure; wider")
+        shows.addItem(.separator())
+        for p in ToolChoice.onProviders {
+            let id = UsageExport.id(p.name)
+            option(p.name, "tool:" + id, compact && pick == .tool(id), "Always \(p.name)'s figure")
+        }
+        let mbs = NSMenuItem(title: "Menu Bar Shows", action: nil, keyEquivalent: ""); mbs.submenu = shows
+        mbs.toolTip = "What the figure in the menu bar is"
+        settings.addItem(mbs)
         toggle("Show Remaining", #selector(toggleRemaining), showRemaining, "Show what's left instead of what's used, like the vendors' own usage screens")
         toggle("Usage History", #selector(toggleHistory), UsageHistory.enabled, "Keeps how high each allowance got each week (or day, or month) on this Mac, to show under it. Turning this off deletes it")
         toggle("Limit Alerts", #selector(toggleAlerts), limitAlerts, "Notifications on this Mac when a tool passes 90%, fills up, comes back, or starts spending on-demand money")
@@ -2205,7 +2297,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         get { UserDefaults.standard.object(forKey: "compact") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "compact") }
     }
-    @objc func toggleCompact() { compact.toggle(); updateTitle(); rebuildMenu() }
+    /// Settings › Menu Bar Shows. "Every Tool" is the wide menu bar; anything else is one figure.
+    @objc func chooseMenuBar(_ sender: NSMenuItem) {
+        guard let v = sender.representedObject as? String else { return }
+        if v == "every" { compact = false } else { compact = true; UserDefaults.standard.set(v, forKey: MenuBarPick.key) }
+        updateTitle(); rebuildMenu()
+    }
 
     /// What was found on this Mac, one line per provider. Also printed by `--setup`.
     static func setupReport(_ statuses: [ProviderStatus]) -> String {
@@ -2508,23 +2605,24 @@ if let i = CommandLine.arguments.firstIndex(of: "--render-icon"), i + 1 < Comman
 }
 
 if let i = CommandLine.arguments.firstIndex(of: "--render-menubar"), i + 1 < CommandLine.arguments.count {
-    // Renders the menu bar item, compact and full, on light and dark bars. Demo figures unless --live.
+    // Renders the menu bar item for each Menu Bar Shows choice, on light and dark bars. Demo figures unless --live.
     func d(_ n: String, _ sh: String, _ u: Double) -> ProviderStatus { ProviderStatus(name: n, short: sh, windows: [UsageWindow(label: "Weekly", usedPercent: u, resetsAt: nil)]) }
     let demo = [d("Claude", "C", 95), d("Codex", "X", 67), d("Grok", "K", 20), d("Grok Bot", "B", 100), d("Muse", "M", 40)]
     let src = CommandLine.arguments.contains("--live") ? fetchAll() : demo
     let scale: CGFloat = 2, W: CGFloat = 260, rowH: CGFloat = 24
-    let rows: [(Bool, NSAppearance.Name)] = [(true, .aqua), (false, .aqua), (true, .darkAqua), (false, .darkAqua)]
+    let picks: [(Bool, MenuBarPick)] = [(true, .next), (true, .fullest), (true, .average), (true, .tool("codex")), (false, .next)]
+    let rows: [(Bool, MenuBarPick, NSAppearance.Name)] = [NSAppearance.Name.aqua, .darkAqua].flatMap { look in picks.map { ($0.0, $0.1, look) } }
     guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(W * scale), pixelsHigh: Int(rowH * CGFloat(rows.count) * scale), bitsPerSample: 8, samplesPerPixel: 4,
                                      hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { exit(1) }
     rep.size = NSSize(width: W, height: rowH * CGFloat(rows.count))
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-    for (n, (compactMode, look)) in rows.enumerated() {
+    for (n, (compactMode, pick, look)) in rows.enumerated() {
         NSAppearance(named: look)!.performAsCurrentDrawingAppearance {
             let y = rowH * CGFloat(rows.count - 1 - n)
             (look == .aqua ? NSColor(white: 0.93, alpha: 1) : NSColor(white: 0.16, alpha: 1)).setFill()
             NSRect(x: 0, y: y, width: W, height: rowH).fill()
-            let t = MenuBarTitle.make(src, compact: compactMode)
+            let t = MenuBarTitle.make(src, compact: compactMode, pick: pick)
             t.image.draw(in: NSRect(x: 8, y: y + (rowH - t.image.size.height) / 2, width: t.image.size.width, height: t.image.size.height))
             t.text.draw(at: NSPoint(x: 8 + t.image.size.width, y: y + 4))
         }
@@ -2546,7 +2644,7 @@ if let i = CommandLine.arguments.firstIndex(of: "--render-preview"), i + 1 < Com
         ProviderStatus(name: "Codex", short: "X", plan: "Pro", windows: [w("Weekly limit", 31, 4.2)]),
         ProviderStatus(name: "Antigravity", short: "A", windows: [UsageWindow(label: "Gemini weekly", usedPercent: 22, resetsAt: Date().addingTimeInterval(5.6 * day), windowSeconds: oneWeek, scoped: true, group: "Gemini Models"),
                                                                   UsageWindow(label: "Gemini 5-hour", usedPercent: 35, resetsAt: Date().addingTimeInterval(3 * 3600), kind: .short, windowSeconds: fiveHours, group: "Gemini Models"),
-                                                                  UsageWindow(label: "Claude weekly", usedPercent: 8, resetsAt: Date().addingTimeInterval(6.1 * day), windowSeconds: oneWeek, scoped: true, group: "Claude and GPT models")]),
+                                                                  UsageWindow(label: "Claude/GPT weekly", usedPercent: 8, resetsAt: Date().addingTimeInterval(6.1 * day), windowSeconds: oneWeek, scoped: true, group: "Claude and GPT models")]),
         ProviderStatus(name: "Grok", short: "K", plan: "SuperGrok", windows: [w("Weekly limit", 12, 5.1)]),
         ProviderStatus(name: "Grok Bot", short: "B", plan: "Grok Bot Plan", windows: [w("Included usage", 27, 6.3), w("On-demand", 40, nil, kind: .spend, len: nil, money: .init(used: 32, cap: 80))]),
         ProviderStatus(name: "Muse", short: "M", plan: "Muse Code Power Usage", windows: [w("Weekly", 64, 3.4), w("5-hour window", 92, 0.08, kind: .short, len: fiveHours)]),
@@ -2575,7 +2673,8 @@ if let i = CommandLine.arguments.firstIndex(of: "--render-preview"), i + 1 < Com
         let line = NSBox(frame: NSRect(x: rowInset, y: 4, width: menuWidth - rowInset * 2, height: 1)); line.boxType = .custom; line.borderWidth = 0; line.fillColor = .separatorColor
         sep.addSubview(line); rows.append(sep)
     }
-    if !rows.isEmpty { rows.removeLast() }   // the trailing separator; none when nothing is set up
+    if historyAwaited(ordered, history: history) { rows.append(NoteRowView("Past weeks appear under each tool after its weekly reset.")) }
+    else if !rows.isEmpty { rows.removeLast() }   // the trailing separator; none when nothing is set up
     let pad: CGFloat = 8
     let height = rows.reduce(0) { $0 + $1.frame.height } + pad * 2
     let root = NSView(frame: NSRect(x: 0, y: 0, width: menuWidth, height: height))
@@ -3361,7 +3460,7 @@ enum SelfTest {
         }
         var ag = blank("Antigravity")
         AntigravityProvider.parse(agUsage(gWeek: #""remaining_fraction":0.6"#, g5: #""remaining_fraction":0"#, cWeek: #""remaining_fraction":1"#, c5: #""remaining_fraction":1"#), into: &ag)
-        check(ag.error == nil && ag.windows.map(\.label) == ["Gemini weekly", "Gemini 5-hour", "Claude weekly"]
+        check(ag.error == nil && ag.windows.map(\.label) == ["Gemini weekly", "Gemini 5-hour", "Claude/GPT weekly"]
               && ag.windows.map(\.usedPercent).map { $0.rounded() } == [40, 100, 0] && ag.windows[2].resetsAt == nil && ag.windows[1].kind == .short
               && ag.windows[2].group == "Claude and GPT models" && ag.headline.map { $0.rounded() } == 40, "antigravity usage \(ag.windows.map(\.label)) \(String(describing: ag.error))")
         check(ag.availability == .available, "antigravity: one group full, the other free, still usable")
@@ -3418,6 +3517,18 @@ enum SelfTest {
         let pick2 = MenuBarTitle.make([oldLots, current], compact: true).text.string
         check(pick2.contains(String(format: "%.0f%%", shownPercent(60))) && !pick2.contains("old"), "menu bar prefers current figures: \(pick2)")
         check(MenuBarTitle.make([oldLots], compact: true).text.string.contains("old"), "menu bar says when its pick is old")
+        // Settings › Menu Bar Shows: the fullest tool, one chosen tool, or the average (naming any full tool).
+        let trio = [mb("A", 100), mb("B", 20), mb("C", 67)]
+        let fullest = MenuBarTitle.make([mb("B", 20), mb("C", 67)], compact: true, pick: .fullest)
+        check(fullest.text.string.contains("67%") && fullest.reason.hasPrefix("C"), "menu bar: fullest tool \(fullest.text.string)")
+        let pinned = MenuBarTitle.make(trio, compact: true, pick: .tool("c"))
+        check(pinned.text.string.contains("67%") && pinned.reason.contains("chosen"), "menu bar: chosen tool \(pinned.text.string)")
+        let gone = MenuBarTitle.make(trio, compact: true, pick: .tool("nope"))
+        check(gone.text.string.contains("20%") && gone.reason.contains("no figures"), "menu bar: a chosen tool with no figures falls back to the next one \(gone.reason)")
+        let avg = MenuBarTitle.make(trio, compact: true, pick: .average)
+        check(avg.text.string.contains("62%") && avg.text.string.contains("avg") && avg.text.string.contains("1 full") && avg.reason.contains("full: A"),
+              "menu bar: average, with the full tool named \(avg.text.string)")
+        check(MenuBarTitle.make([mb("B", 20), mb("C", 60)], compact: true, pick: .average).text.string.contains("40%"), "menu bar: average of two")
         var assumed = mb("Assumed", 0); assumed.windows[0].assumedReset = true
         check(assumed.uncertain() && !current.uncertain(), "an assumed reset isn't a current figure")
         check(HeaderRowView.state(oldLots).text.hasSuffix("old") && HeaderRowView.state(oldLots).color == .secondaryLabelColor, "old figures keep their number, in grey: \(HeaderRowView.state(oldLots).text)")
@@ -3573,6 +3684,12 @@ enum SelfTest {
         hc.windows = [UsageWindow(label: "Weekly (all)", usedPercent: 40, resetsAt: hnow.addingTimeInterval(oneDay)), UsageWindow(label: "Weekly Opus", usedPercent: 10, resetsAt: hnow.addingTimeInterval(oneDay), scoped: true)]
         let hrows = providerRows(hc, history: [UsageHistory.key("Claude", "Weekly (all)"): hser, UsageHistory.key("Claude", "Weekly Opus"): hser])
         check(hrows.count == 4 && hrows[2] is HistoryRowView, "history row under the tool-wide allowance only \(hrows.map { String(describing: type(of: $0)) })")
+        // Before a first finished week, one line at the bottom of the menu instead of a row under each tool.
+        let hwait = UsageHistory.Series(windowSeconds: oneWeek, periods: [.init(end: hnow.addingTimeInterval(oneDay), peak: 9, lastSeen: hnow)])
+        let wstore = [UsageHistory.key("Claude", "Weekly (all)"): hwait]
+        check(providerRows(hc, history: wstore).count == 3 && providerRows(hc, history: wstore, firstWeekRows: true).count == 4
+              && historyAwaited([hc], history: wstore) && !historyAwaited([hc], history: [UsageHistory.key("Claude", "Weekly (all)"): hser]),
+              "first-week history is one line in the menu, not a row per tool")
         check(UsageHistory.unit(oneDay) == "day" && UsageHistory.unit(30 * oneDay) == "month" && UsageHistory.unit(nil) == "period", "history units")
 
         print("selftest: \(passes) passed, \(failures) failed (\(ProcessInfo.processInfo.machineHardwareName))")
