@@ -75,6 +75,11 @@ struct ProviderStatus {
     /// The vendor answered but sent no figures this time (Muse between windows, Grok Bot mid-update). Not an
     /// error, but the last figures are kept, marked as old, rather than replaced by nothing.
     var keepsLast = false
+    /// Another tool that draws on this same allowance (Grok Bot shares Grok's since Grok's tools were unified), so
+    /// summaries count it once. Set on the second of the pair only.
+    var sharedWith: String? = nil
+    /// On-demand use is switched on with no cap: once the allowance is used up, work goes on at a cost.
+    var onDemandUncapped = false
 
     /// Headline figure for the menu bar: the most-used window.
     var displayPlan: String? { [plan, account].compactMap { $0 }.joined(separator: " · ").nilIfEmpty }
@@ -107,7 +112,7 @@ struct ProviderStatus {
         let allowances = headlineWindows
         let fullAllowances = allowances.contains(where: \.scoped) ? (allowances.allSatisfy(\.isFull) ? allowances : []) : allowances.filter(\.isFull)
         if !fullAllowances.isEmpty {
-            if windows.contains(where: { $0.kind == .spend && !$0.isFull }) {
+            if onDemandUncapped || windows.contains(where: { $0.kind == .spend && !$0.isFull }) {
                 // Paying once the short window resets; blocked until then.
                 if let s = shortBack { return .blocked(until: s) }
                 return .paidOnly
@@ -166,6 +171,40 @@ struct ProviderStatus {
             return x
         }
         return s
+    }
+
+    /// Tools that draw on one allowance: Grok and Grok Bot have shared one since Grok's tools were unified. When
+    /// both report the same reset, the newer reading is shown on both rows and Grok Bot is marked as sharing
+    /// Grok's, so the average and fullest figures count it once. A tool with an error is never the source.
+    static func linkShared(_ statuses: [ProviderStatus]) -> [ProviderStatus] {
+        guard let gi = statuses.firstIndex(where: { $0.name == "Grok" }), let bi = statuses.firstIndex(where: { $0.name == "Grok Bot" }) else { return statuses }
+        var out = statuses
+        var g = out[gi], b = out[bi]
+        guard g.missing == nil, b.missing == nil, g.error == nil || b.error == nil,
+              let gw = g.windows.firstIndex(where: { $0.headline && !$0.assumedReset && $0.resetsAt != nil }),
+              let bw = b.windows.firstIndex(where: { $0.headline && !$0.assumedReset && $0.resetsAt != nil }),
+              abs(g.windows[gw].resetsAt!.timeIntervalSince(b.windows[bw].resetsAt!)) <= 120 else { return statuses }
+        let sharedNote = "Same allowance as Grok"
+        // Which reading is newer: Grok's comes from the CLI on every refresh, Grok Bot's from the app's own last check.
+        let grokNewer = b.error != nil || (g.error == nil && g.fetchedAt >= b.fetchedAt)
+        if grokNewer {
+            b.windows[bw].usedPercent = g.windows[gw].usedPercent
+            b.windows[bw].resetsAt = g.windows[gw].resetsAt
+            b.fetchedAt = g.fetchedAt; b.staleSince = g.staleSince; b.error = nil
+            b.note = sharedNote + "; figures from the Grok CLI"
+            b.link = URL(string: "https://cursor.com/dashboard")
+        } else {
+            g.windows[gw].usedPercent = b.windows[bw].usedPercent
+            g.windows[gw].resetsAt = b.windows[bw].resetsAt
+            g.fetchedAt = b.fetchedAt; g.staleSince = b.staleSince
+            if g.error == nil { g.note = "Same allowance as Grok Bot; figures from Grok Bot's latest reading" }
+            b.note = sharedNote
+        }
+        b.sharedWith = "Grok"
+        // Either one knowing on-demand use is uncapped holds for both.
+        if g.onDemandUncapped || b.onDemandUncapped { g.onDemandUncapped = true; b.onDemandUncapped = true }
+        out[gi] = g; out[bi] = b
+        return out
     }
 }
 
@@ -828,8 +867,9 @@ func agoText(_ d: Date) -> String {
 
 // MARK: - Grok Build via the CLI's own agent (JSON-RPC over stdio)
 //
-// `grok agent stdio` speaks the Agent Client Protocol. The TUI's /usage screen asks it for
-// `_x.ai/billing`; we ask the same question, so the app never touches the auth token itself.
+// `grok agent stdio` speaks the Agent Client Protocol. Its own /usage screen asks it for the account's usage
+// (`_x.ai/account/usage` since the unified CLI of Nov 2026, `_x.ai/billing` before); we ask the same question,
+// so the app never touches the auth token itself. The unified CLI answers without a sign-in step.
 
 final class ACPClient {
     private let proc = Process()
@@ -990,6 +1030,9 @@ struct GrokProvider: Provider {
             st.error = "The grok agent refused to start a session (\(redacted(e["message"] as? String ?? "no reason given"))); its protocol may have changed. Try Check for Updates."
             return st
         }
+        // The unified CLI answers this without a sign-in step; an older one doesn't know it, and gets the old route.
+        if let reply = client.call("_x.ai/account/usage", [:]),
+           ((reply["error"] as? [String: Any])?["code"] as? Int) != -32601 { return Self.unified(client, reply: reply, into: st) }
         guard let auth = client.call("authenticate", ["methodId": "cached_token"]) else {
             st.error = "grok agent didn't answer authenticate"; return st
         }
@@ -1008,6 +1051,24 @@ struct GrokProvider: Provider {
             st.error = "No billing answer from grok agent"; return st
         }
         Self.parse(billing: result, into: &st)
+        return st
+    }
+
+    /// The unified CLI (2.0 and later, signed in through Cursor) answers `_x.ai/account/usage` with no sign-in step.
+    /// Only when it refuses does Leeway ask whether it's signed in, to say why.
+    static func unified(_ client: ACPClient, reply: [String: Any], into start: ProviderStatus) -> ProviderStatus {
+        var st = start
+        if let e = reply["error"] as? [String: Any] {
+            if let sub = client.call("_x.ai/auth/check_subscription", [:])?["result"] as? [String: Any], sub["authenticated"] as? Bool == false {
+                st.error = "Grok isn't signed in. Run `grok` to sign in."; return st
+            }
+            let why = (e["message"] as? String ?? "").lowercased()
+            st.error = ["authentication required", "not signed in", "login", "unauthor"].contains(where: why.contains)
+                ? "Grok isn't signed in. Run `grok` to sign in."
+                : "The grok agent wouldn't report usage (\(redacted(e["message"] as? String ?? "no reason given"))); its protocol may have changed. Try Check for Updates."
+            return st
+        }
+        parse(accountUsage: reply["result"] as? [String: Any] ?? [:], into: &st)
         return st
     }
 }
@@ -1115,6 +1176,7 @@ struct GrokBotProvider: Provider {
         let readAt = (reading["readAtMs"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) } ?? blob.mtime
         st.fetchedAt = readAt
         var notes = Self.parse(usage: usage, into: &st)
+        if let n = st.note { notes.append(n) }   // on-demand with no cap
         st = st.rolledOver()
         // The app refreshes this reading itself; say when it stops being current.
         let running = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.anysphere.sand").isEmpty
@@ -1264,12 +1326,38 @@ extension GrokProvider {
         let prepaid = val("prepaidBalance")
         if prepaid > 0 { st.note = String(format: "Prepaid balance: %.2f", prepaid) }
     }
+
+    /// Parses the result of the unified CLI's `_x.ai/account/usage`: kind "planUsage" carries the plan, the period
+    /// ("weekly" or "monthly"), usedPercent, resetsAtMs and onDemand (mode "limited" with cents, "unlimited", ...).
+    /// The other kinds have no allowance to show: team-managed limits, an API key, or no billing data.
+    static func parse(accountUsage r: [String: Any], into st: inout ProviderStatus) {
+        switch r["kind"] as? String {
+        case "planUsage": break
+        case "managedByTeam": st.note = "Usage limits are managed by your team."; return
+        case "apiKey", "modelEndpoint", "selfMetered": st.note = "Grok is using an API key, which has no plan allowance to show."; return
+        case "noBillingData": st.note = "Grok has no usage figures for this account yet."; st.keepsLast = true; return
+        default: st.error = "The usage reply wasn't understood; its format may have changed. Try Check for Updates."; return
+        }
+        if let plan = r["plan"] as? String, !plan.isEmpty { st.plan = plan }
+        let reset = (r["resetsAtMs"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) }
+        // A missing percent with a reset time means nothing used yet; with neither, the format has changed.
+        guard let pct = (r["usedPercent"] as? Double) ?? (reset != nil ? 0 : nil) else {
+            st.error = "The usage reply had no figures in it; its format may have changed. Try Check for Updates."; return
+        }
+        let period = (r["period"] as? String ?? "").lowercased()
+        let label = ["weekly": "Weekly limit", "monthly": "Monthly limit", "daily": "Daily limit"][period] ?? "Usage limit"
+        st.windows.append(UsageWindow(label: label, usedPercent: min(100, max(0, pct)), resetsAt: reset,
+                                      windowSeconds: ["weekly": oneWeek, "daily": oneDay][period]))
+        GrokBotProvider.onDemand(r["onDemand"] as? [String: Any], into: &st)
+        if r["partialFailure"] is [String: Any] || r["partialFailure"] is String { st.note = [st.note, "Some figures couldn't be fetched this time"].compactMap { $0 }.joined(separator: " · ") }
+    }
 }
 
 extension GrokBotProvider {
     /// Parses the `usage` object of Grok Bot's cached weekly-usage reading; returns note fragments.
     static func parse(usage: [String: Any], into st: inout ProviderStatus) -> [String] {
-        var plan = (usage["grokPlanLabel"] as? String) ?? "Grok Bot"
+        // The unified plan's own name ("Ultra") when there is one: the same plan the Grok CLI shows.
+        var plan = (usage["unifiedPlanName"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (usage["grokPlanLabel"] as? String) ?? "Grok Bot"
         if usage["isSandTrial"] as? Bool == true { plan += " (trial)" }
         if usage["isTeamSeat"] as? Bool == true { plan += " · team seat" }
         st.plan = plan
@@ -1277,13 +1365,24 @@ extension GrokBotProvider {
         if let pct = usage["percentUsed"] as? Double {
             st.windows.append(UsageWindow(label: "Included usage", usedPercent: min(max(pct, 0), 100), resetsAt: reset, windowSeconds: oneWeek))
         }
-        if let od = usage["onDemand"] as? [String: Any], let limit = od["limitCents"] as? Double, limit > 0 {
-            let used = (od["usedCents"] as? Double) ?? 0
-            st.windows.append(UsageWindow(label: "On-demand", usedPercent: min(used / limit * 100, 100), resetsAt: nil, kind: .spend,
-                                          money: .init(used: used / 100, cap: limit / 100)))
-        }
+        onDemand(usage["onDemand"] as? [String: Any], into: &st)
         if !st.windows.contains(where: \.headline) { st.error = "Grok Bot's saved reading had no allowance figure Leeway recognises; its format may have changed. Try Check for Updates." }
         return []
+    }
+
+    /// On-demand use, as Grok Bot and the unified Grok CLI both report it: a cap in cents ("limited", or just a
+    /// limitCents), or "unlimited", which has no cap to draw a bar against.
+    static func onDemand(_ od: [String: Any]?, into st: inout ProviderStatus) {
+        guard let od = od else { return }
+        let used = (od["usedCents"] as? Double) ?? 0
+        if let limit = od["limitCents"] as? Double, limit > 0 {
+            st.windows.append(UsageWindow(label: "On-demand", usedPercent: min(used / limit * 100, 100), resetsAt: nil, kind: .spend,
+                                          money: .init(used: used / 100, cap: limit / 100)))
+        } else if (od["mode"] as? String) == "unlimited" {
+            st.onDemandUncapped = true
+            let spent = used > 0 ? ", \(dollars(used / 100)) so far" : ""
+            st.note = [st.note, "On-demand use has no cap\(spent)"].compactMap { $0 }.joined(separator: " · ")
+        }
     }
 }
 
@@ -1815,6 +1914,8 @@ enum MenuBarTitle {
             }
             let ordered = withFigures.sorted { (rank($0), $0.headline ?? 100) < (rank($1), $1.headline ?? 100) }
             let working = withFigures.filter { $0.error == nil }
+            // For the average and the fullest, a tool sharing another's allowance counts once (with its partner there).
+            let distinct = working.filter { s in !(s.sharedWith.map { p in working.contains { $0.name == p } } ?? false) }
             func figure(_ u: Double, old: Bool, extra: String = "") {
                 title.append(NSAttributedString(string: String(format: "%.0f%%", shownPercent(u)), attributes: [.font: font, .foregroundColor: barColor(u)]))
                 // Old figures say so, so the pick isn't taken as current.
@@ -1839,19 +1940,19 @@ enum MenuBarTitle {
                 return nil
             }()
             switch pick {
-            case .average where !working.isEmpty:
-                // One figure for everything: the mean of each tool's headline. A full tool would vanish into it, so
-                // it's named alongside.
-                let avg = working.compactMap(\.headline).reduce(0, +) / Double(working.count)
+            case .average where !distinct.isEmpty:
+                // One figure for everything: the mean of each allowance's headline. A full tool would vanish into it,
+                // so it's named alongside.
+                let avg = distinct.compactMap(\.headline).reduce(0, +) / Double(distinct.count)
                 // "old" only when every figure is: one tool's old reading (Muse's, say) doesn't make the average old.
-                figure(avg, old: working.allSatisfy { $0.uncertain() }, extra: "avg ")
-                let full = working.filter { if case .blocked = $0.availability { return true }; return false }
+                figure(avg, old: distinct.allSatisfy { $0.uncertain() }, extra: "avg ")
+                let full = distinct.filter { if case .blocked = $0.availability { return true }; return false }
                 if !full.isEmpty {
                     title.append(NSAttributedString(string: " · \(full.count) full", attributes: [.font: small, .foregroundColor: NSColor.systemRed]))
                 }
-                reason = "Average of \(working.count) tools' figures" + (full.isEmpty ? "" : "; full: " + full.map(\.name).joined(separator: ", "))
-            case .fullest where !working.isEmpty:
-                let f = working.max { ($0.headline ?? 0) < ($1.headline ?? 0) }!
+                reason = "Average of \(distinct.count) " + (distinct.count == working.count ? "tools' figures" : "allowances (Grok and Grok Bot share one)") + (full.isEmpty ? "" : "; full: " + full.map(\.name).joined(separator: ", "))
+            case .fullest where !distinct.isEmpty:
+                let f = distinct.max { ($0.headline ?? 0) < ($1.headline ?? 0) }!
                 one(f, allFull: false)
                 reason = "\(f.name), the tool closest to its limit"
             case .tool where chosen != nil:
@@ -1995,7 +2096,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             group.wait()
             DispatchQueue.main.async {
                 // A tool turned off while this refresh was under way stays off.
-                self.statuses = results.compactMap { $0 }.filter { ToolChoice.isOn($0.name) }.map { self.merge($0) }
+                self.statuses = ProviderStatus.linkShared(results.compactMap { $0 }.filter { ToolChoice.isOn($0.name) }.map { self.merge($0) })
                 self.lastUpdate = Date()
                 if self.hadLiveRefresh { self.postAlerts(previous: previous, current: self.statuses) }
                 self.hadLiveRefresh = true
@@ -2710,7 +2811,7 @@ func fetchAll() -> [ProviderStatus] {
         let r = provs[i].fetch()
         lock.lock(); out[i] = r; lock.unlock()
     }
-    return out.compactMap { $0 }
+    return ProviderStatus.linkShared(out.compactMap { $0 })
 }
 
 enum UsageExport {
@@ -2720,6 +2821,8 @@ enum UsageExport {
     }
     static func isoString(_ d: Date?) -> Any { d.map { ISO8601DateFormatter().string(from: $0) } ?? NSNull() }
     static func id(_ name: String) -> String { name.lowercased().replacingOccurrences(of: " ", with: "-") }
+    /// Every provider id, for messages that list them.
+    static var knownIDs: String { allProviders.map { id($0.name) }.joined(separator: ", ") }
     static func round1(_ v: Double) -> Double { (v * 10).rounded() / 10 }
 
     /// The JSON shape agents see. Deliberately excludes the signed-in account and anything credential-like.
@@ -2755,13 +2858,15 @@ enum UsageExport {
                 },
                 "message": (s.missing ?? s.error ?? s.note) as Any? ?? NSNull(),
                 "data_as_of": isoString(s.staleSince ?? s.fetchedAt),
+                "shared_with": s.sharedWith.map(id) as Any? ?? NSNull(),
+                "on_demand_uncapped": s.onDemandUncapped,
             ]
         }
         providers += allProviders.filter { off.contains(id($0.name)) }.map { p in
             ["id": id(p.name), "name": p.name, "status": "turned_off", "plan": NSNull(), "error_kind": NSNull(), "needs_setup": false,
              "figures_current": false, "usable_now": false, "paid_only": false, "blocked_until": NSNull(), "data_age_seconds": NSNull(),
              "used_percent": NSNull(), "remaining_percent": NSNull(), "resets_at": NSNull(), "windows": [] as [Any],
-             "message": "Turned off in Leeway's Settings › Tools", "data_as_of": NSNull()]
+             "message": "Turned off in Leeway's Settings › Tools", "data_as_of": NSNull(), "shared_with": NSNull(), "on_demand_uncapped": false]
         }
         return ["schema_version": schemaVersion, "app": productName, "version": appVersion, "generated_at": isoString(generated), "providers": providers]
     }
@@ -2803,6 +2908,8 @@ enum UsageExport {
             default: st.note = message
             }
             st.needsSetup = p["needs_setup"] as? Bool ?? false
+            st.sharedWith = (p["shared_with"] as? String).flatMap { sid in allProviders.first { id($0.name) == sid }?.name }
+            st.onDemandUncapped = p["on_demand_uncapped"] as? Bool ?? false
             st.windows = (p["windows"] as? [[String: Any]] ?? []).compactMap { w in
                 guard let l = w["label"] as? String, let u = w["used_percent"] as? Double else { return nil }
                 let kind = (w["kind"] as? String).flatMap(UsageWindow.Kind.init(rawValue:)) ?? ((w["counts_toward_headline"] as? Bool ?? true) ? .allowance : .short)
@@ -2835,7 +2942,7 @@ enum UsageExport {
         let age = ((try? FileManager.default.attributesOfItem(atPath: snapshotURL.path))?[.modificationDate] as? Date).map { Date().timeIntervalSince($0) }
         let running = appRunning
         if !saved.isEmpty, running || (age ?? .infinity) < maxAge { return data(saved, off: ToolChoice.off) }
-        let live = fetchAll().map { f in ProviderStatus.merged(f, over: saved.first { $0.short == f.short }) }
+        let live = ProviderStatus.linkShared(fetchAll().map { f in ProviderStatus.merged(f, over: saved.first { $0.short == f.short }) })
         if !running { writeSnapshot(live) }
         return data(live, off: ToolChoice.off)
     }
@@ -3122,7 +3229,7 @@ enum MCPServer {
                 if let want = args["provider"] as? String, !want.isEmpty {
                     let w = UsageExport.id(want)
                     guard allProviders.contains(where: { UsageExport.id($0.name) == w }) else {
-                        return reply(result(["error": "No provider called \(want). Known: claude, codex, gemini, grok, grok-bot, muse."], isError: true))
+                        return reply(result(["error": "No provider called \(want). Known: \(UsageExport.knownIDs)."], isError: true))
                     }
                     h["windows"] = (h["windows"] as? [[String: Any]] ?? []).filter { ($0["provider_id"] as? String) == w }
                 }
@@ -3137,7 +3244,7 @@ enum MCPServer {
                 }
                 if let want = args["provider"] as? String, !want.isEmpty {
                     providers = providers.filter { matches($0, want) }
-                    if providers.isEmpty { return reply(result(["error": "No provider called \(want). Known: claude, codex, gemini, grok, grok-bot, muse."], isError: true)) }
+                    if providers.isEmpty { return reply(result(["error": "No provider called \(want). Known: \(UsageExport.knownIDs)."], isError: true)) }
                 }
                 usage["providers"] = providers
                 return reply(result(usage))
@@ -3149,7 +3256,7 @@ enum MCPServer {
                 let among = (args["among"] as? [String]) ?? []
                 let unknown = among.filter { want in !providers.contains { matches($0, want) } }
                 if !among.isEmpty && unknown.count == among.count {
-                    return reply(result(["error": "No provider called \(unknown.joined(separator: ", ")). Known: claude, codex, gemini, grok, grok-bot, muse."], isError: true))
+                    return reply(result(["error": "No provider called \(unknown.joined(separator: ", ")). Known: \(UsageExport.knownIDs)."], isError: true))
                 }
                 // Older snapshots lack usable_now/paid_only: treat those as usable and free. Within each, current
                 // figures before old ones.
@@ -3529,6 +3636,56 @@ enum SelfTest {
         check(avg.text.string.contains("62%") && avg.text.string.contains("avg") && avg.text.string.contains("1 full") && avg.reason.contains("full: A"),
               "menu bar: average, with the full tool named \(avg.text.string)")
         check(MenuBarTitle.make([mb("B", 20), mb("C", 60)], compact: true, pick: .average).text.string.contains("40%"), "menu bar: average of two")
+
+        // 1.4.1: the unified Grok CLI's `_x.ai/account/usage`.
+        var gUni = blank("Grok")
+        GrokProvider.parse(accountUsage: obj(#"{"kind":"planUsage","plan":"Ultra","period":"weekly","usedPercent":0.2,"resetsAtMs":1893456000000,"onDemand":{"mode":"unlimited","usedCents":1234},"partialFailure":null}"#), into: &gUni)
+        check(gUni.plan == "Ultra" && gUni.windows.map(\.label) == ["Weekly limit"] && gUni.headline == 0.2 && gUni.windows[0].windowSeconds == oneWeek
+              && gUni.windows[0].resetsAt == Date(timeIntervalSince1970: 1893456000), "grok unified: plan, weekly figure and reset \(gUni.windows)")
+        check(gUni.onDemandUncapped && gUni.note == "On-demand use has no cap, $12.34 so far" && gUni.error == nil, "grok unified: uncapped on-demand \(gUni.note ?? "")")
+        var gl = blank("Grok")
+        GrokProvider.parse(accountUsage: obj(#"{"kind":"planUsage","plan":"Pro","period":"monthly","resetsAtMs":1893456000000,"onDemand":{"mode":"limited","usedCents":500,"limitCents":2000}}"#), into: &gl)
+        check(gl.windows.map(\.label) == ["Monthly limit", "On-demand"] && gl.headline == 0 && gl.windows[1].money?.cap == 20 && !gl.onDemandUncapped,
+              "grok unified: a missing percent with a reset is 0%, a capped on-demand gets its row \(gl.windows.map(\.label))")
+        var gt = blank("Grok"); GrokProvider.parse(accountUsage: obj(#"{"kind":"managedByTeam"}"#), into: &gt)
+        var gx = blank("Grok"); GrokProvider.parse(accountUsage: obj(#"{"kind":"somethingNew","usedPercent":5}"#), into: &gx)
+        var gn = blank("Grok"); GrokProvider.parse(accountUsage: obj(#"{"kind":"planUsage","plan":"Ultra"}"#), into: &gn)
+        check(gt.error == nil && gt.note?.contains("team") == true && UsageExport.errorKind(gx.error ?? "") == "format_changed" && gn.error != nil,
+              "grok unified: team-managed is a note; an unknown kind or no figures is a changed format")
+        // Grok Bot: the unified plan name, and uncapped on-demand.
+        var bu = blank("Grok Bot")
+        _ = GrokBotProvider.parse(usage: obj(#"{"percentUsed":3.9,"nextResetMs":1893456000000,"grokPlanLabel":"Grok Bot Plan","unifiedPlanName":"Ultra","onDemand":{"mode":"unlimited","usedCents":0}}"#), into: &bu)
+        check(bu.plan == "Ultra" && bu.onDemandUncapped && bu.note == "On-demand use has no cap", "grokbot: unified plan name, uncapped on-demand \(bu.plan ?? "")")
+        var fullUncapped = mb("U", 100); fullUncapped.onDemandUncapped = true
+        check(fullUncapped.availability == .paidOnly && verdict(fullUncapped)?.text == "paying on-demand", "a full allowance with uncapped on-demand is paid-only, not blocked")
+
+        // Grok and Grok Bot on one allowance: the newer reading on both rows, counted once in summaries.
+        let sharedReset = Date().addingTimeInterval(3 * 86400)
+        func sh(_ n: String, _ u: Double, reset: Date = sharedReset, ago: TimeInterval = 0) -> ProviderStatus {
+            ProviderStatus(name: n, short: "?", windows: [UsageWindow(label: "w", usedPercent: u, resetsAt: reset, windowSeconds: oneWeek)], fetchedAt: Date().addingTimeInterval(-ago))
+        }
+        var oldBot = sh("Grok Bot", 4, reset: sharedReset.addingTimeInterval(30), ago: 3 * 3600); oldBot.staleSince = oldBot.fetchedAt
+        let linked = ProviderStatus.linkShared([sh("Grok", 10), oldBot, sh("Codex", 50)])
+        check(linked[1].headline == 10 && linked[1].sharedWith == "Grok" && linked[1].staleSince == nil && linked[0].sharedWith == nil
+              && linked[1].note?.hasPrefix("Same allowance as Grok") == true, "shared allowance: Grok Bot takes the CLI's newer figure \(linked[1])")
+        check(ProviderStatus.linkShared(linked).map(\.headline) == linked.map(\.headline), "linking twice changes nothing")
+        let sAvg = MenuBarTitle.make(linked, compact: true, pick: .average)
+        check(sAvg.text.string.contains("30%") && sAvg.reason.contains("share one"), "shared allowance counts once in the average \(sAvg.text.string) \(sAvg.reason)")
+        let newerBot = ProviderStatus.linkShared([sh("Grok", 10, ago: 600), sh("Grok Bot", 25)])
+        check(newerBot[0].headline == 25 && newerBot[0].note?.contains("Grok Bot") == true, "shared allowance: Grok takes Grok Bot's newer figure")
+        var brokenGrok = sh("Grok", 10); brokenGrok.error = "Grok isn't signed in. Run `grok` to sign in."
+        let fromBot = ProviderStatus.linkShared([brokenGrok, sh("Grok Bot", 25, ago: 60)])
+        check(fromBot[1].headline == 25 && fromBot[0].error != nil
+              && MenuBarTitle.make(fromBot, compact: true, pick: .average).text.string.contains("25%"), "a failing Grok never overwrites Grok Bot, and Grok Bot still counts")
+        let apart = ProviderStatus.linkShared([sh("Grok", 10), sh("Grok Bot", 25, reset: sharedReset.addingTimeInterval(86400))])
+        check(apart[1].sharedWith == nil && apart[1].headline == 25, "different resets: separate allowances")
+        let sj = UsageExport.object(linked)["providers"] as? [[String: Any]] ?? []
+        check(sj.first { $0["id"] as? String == "grok-bot" }?["shared_with"] as? String == "grok" && sj.first?["shared_with"] is NSNull, "agents see the shared allowance")
+        let sURL = URL(fileURLWithPath: NSTemporaryDirectory() + "leeway-shared-\(getpid()).json")
+        try? UsageExport.data(ProviderStatus.linkShared([sh("Grok", 10), sh("Grok Bot", 4)]).map { var x = $0; x.onDemandUncapped = true; return x }).write(to: sURL)
+        let sBack = UsageExport.load(from: sURL); try? FileManager.default.removeItem(at: sURL)
+        check(sBack.first { $0.name == "Grok Bot" }?.sharedWith == "Grok" && sBack.allSatisfy(\.onDemandUncapped), "snapshot keeps the shared allowance and uncapped on-demand")
+        check(UsageExport.knownIDs.contains("antigravity") && UsageExport.knownIDs.contains("grok-bot"), "MCP errors list every tool \(UsageExport.knownIDs)")
         var assumed = mb("Assumed", 0); assumed.windows[0].assumedReset = true
         check(assumed.uncertain() && !current.uncertain(), "an assumed reset isn't a current figure")
         check(HeaderRowView.state(oldLots).text.hasSuffix("old") && HeaderRowView.state(oldLots).color == .secondaryLabelColor, "old figures keep their number, in grey: \(HeaderRowView.state(oldLots).text)")

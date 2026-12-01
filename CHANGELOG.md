@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.4.1
+
+- Grok: works again with the unified Grok CLI (2.0 and later, signed in through
+  Cursor), which replaced the call Leeway asked for usage and left the row saying
+  the sign-in had expired. Leeway now asks for the same figures the CLI's /usage
+  screen shows, with no sign-in step; older CLIs still work as before. The row shows
+  your plan (for example "Ultra") and says when on-demand use has no cap.
+- Grok and Grok Bot now share one allowance. When both report the same reset, both
+  rows show the newer figure, so Grok Bot's no longer waits for the app to be
+  opened, and the menu bar's average and fullest count that allowance once. Agents
+  see `shared_with: "grok"` on Grok Bot.
+- A full allowance with uncapped on-demand use counts as "paying on-demand", not
+  full. Agents see `on_demand_uncapped`.
+- Grok Bot shows the unified plan's name when it has one.
+- An agent asking for a tool Leeway doesn't know is now told every valid name,
+  Antigravity included.
+
 ## 1.4.0
 
 - Settings › Menu Bar Shows: the next tool to use (as before), the fullest tool, the

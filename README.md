@@ -25,7 +25,7 @@ Swift file you can read in a sitting.
 | Codex | Codex CLI signed in with ChatGPT | Weekly limit, plan, credits, limit resets |
 | Gemini | Gemini CLI signed in | Per-model quota |
 | Antigravity | `agy` (Antigravity CLI) signed in | Weekly and 5-hour limits for its Gemini models and its Claude and GPT models |
-| Grok Build | `grok` CLI signed in | Weekly limit, plan, pay-as-you-go |
+| Grok Build | `grok` CLI signed in | Weekly limit, plan, on-demand (pay-as-you-go) |
 | Grok Bot | Grok Bot desktop app | Included usage, on-demand spend against cap |
 | Muse Code | `muse` CLI signed in | Weekly and 5-hour windows |
 
@@ -65,7 +65,7 @@ notarized. Upgrading quits Leeway; open it again from Applications.
 Releases are built by GitHub Actions from the tagged commit, with a signed build
 provenance attestation. With the GitHub CLI:
 
-    gh attestation verify Leeway-1.4.0.dmg --repo d0s1nt/leeway
+    gh attestation verify Leeway-1.4.1.dmg --repo d0s1nt/leeway
 
 `SHA256SUMS.txt` on each release lists the checksums.
 </details>
@@ -125,6 +125,10 @@ your Mac's settings.
 - **Grok Bot's figures** are the ones the Grok Bot app saved on its last check;
   Leeway can't ask for new ones. When they're over 15 minutes old the row says when
   Grok Bot last checked, and while Grok Bot is closed, clicking the row opens it.
+  Since Grok's tools were unified (Grok CLI 2.0), Grok and Grok Bot share one
+  allowance. When both report the same reset, both rows show the newer figure
+  (usually the Grok CLI's, which Leeway can ask for at any time), Grok Bot's row
+  says "Same allowance as Grok", and the menu bar's average and fullest count it once.
 - **Past weeks** sit under each weekly allowance: a small bar for how high it got
   each week (up to six), this week so far as an outline, and what it usually
   reaches (or, with one week, what it reached). Until a tool has a finished week,
@@ -165,6 +169,8 @@ server with three read-only tools:
   Failures carry an `error_kind`: `needs_sign_in`, `rate_limited`, `format_changed`,
   `offline`, `keychain` or `other`, so agents never have to read the message. A tool
   you've unticked in Settings › Tools is listed with status `turned_off` and no figures.
+  Grok Bot carries `shared_with: "grok"` when it draws on Grok's allowance, and
+  `on_demand_uncapped` says work goes on, at a cost, once an allowance is used up.
 - **`best_available`**: the tools that are set up, ranked for taking work now:
   tools that aren't blocked first, free allowance before paid, current figures before
   old ones (`figures_current`), then the most room. Optionally among some providers;
@@ -228,7 +234,8 @@ By default the app only reads. Specifically:
   Antigravity's own allowance for the Claude and GPT models you can use inside it,
   separate from your Claude plan.
 - **Grok Build:** nothing directly. It runs `grok agent stdio` and asks the agent for
-  billing, so the CLI handles its own sign-in.
+  the usage its own /usage screen shows (no model call, no conversation), so the CLI
+  handles its own sign-in.
 - **Grok Bot:** the reading the app already cached in `~/Library/Application Support/Grok Bot/`.
   No network at all.
 - **Muse:** the output of `muse usage --json`, and Muse's session journal when its
