@@ -15,7 +15,12 @@ struct UsageWindow {
         case short       // a rolling window such as 5 hours: doesn't drive the headline, but blocks the tool while full
         case spend       // pay-as-you-go or on-demand money against a cap
     }
-    struct Money { let used: Double; let cap: Double }   // dollars
+    /// An amount spent against a cap, in whole currency units (dollars, pounds). Most vendors bill in USD; Claude's
+    /// extra usage is in the account's own currency.
+    struct Money {
+        let used: Double; let cap: Double; var currency: String = "USD"
+        var symbol: String { ["USD": "$", "GBP": "£", "EUR": "€", "AUD": "A$", "CAD": "C$", "JPY": "¥", "INR": "₹"][currency.uppercased()] ?? currency.uppercased() + " " }
+    }
 
     let label: String
     var usedPercent: Double      // 0...100
@@ -49,6 +54,14 @@ struct UsageWindow {
         let out = now.addingTimeInterval((100 - usedPercent) / rate)
         return out < r ? out : nil
     }
+    /// A run-out worth a line in the menu: a quarter of the window gone (earlier, a busy first day reads as a trend)
+    /// and well before the reset (at least 3 hours, and a tenth of the window), so a tool that only just reaches its
+    /// limit as the window ends doesn't get a warning.
+    func runOutWarning(at now: Date = Date()) -> Date? {
+        guard (elapsed(at: now) ?? 0) >= 0.25, let out = projectedRunOut(at: now), let r = resetsAt, let len = windowSeconds,
+              r.timeIntervalSince(out) >= max(3 * 3600, len / 10) else { return nil }
+        return out
+    }
 }
 
 /// Whether a tool can take work right now, which isn't the same as its weekly figure: a full 5-hour window
@@ -80,6 +93,9 @@ struct ProviderStatus {
     var sharedWith: String? = nil
     /// On-demand use is switched on with no cap: once the allowance is used up, work goes on at a cost.
     var onDemandUncapped = false
+    /// Usage bought ahead that work can go on with once the allowance is used up: Codex credits, a Grok prepaid
+    /// balance. Shown as said ("120 credits", "$5 prepaid").
+    var paidBalance: String? = nil
 
     /// Headline figure for the menu bar: the most-used window.
     var displayPlan: String? { [plan, account].compactMap { $0 }.joined(separator: " · ").nilIfEmpty }
@@ -112,7 +128,7 @@ struct ProviderStatus {
         let allowances = headlineWindows
         let fullAllowances = allowances.contains(where: \.scoped) ? (allowances.allSatisfy(\.isFull) ? allowances : []) : allowances.filter(\.isFull)
         if !fullAllowances.isEmpty {
-            if onDemandUncapped || windows.contains(where: { $0.kind == .spend && !$0.isFull }) {
+            if onDemandUncapped || paidBalance != nil || windows.contains(where: { $0.kind == .spend && !$0.isFull }) {
                 // Paying once the short window resets; blocked until then.
                 if let s = shortBack { return .blocked(until: s) }
                 return .paidOnly
@@ -167,7 +183,7 @@ struct ProviderStatus {
         var s = self
         s.windows = windows.map { w in
             guard let r = w.resetsAt, r < now.addingTimeInterval(-300) else { return w }
-            var x = w; x.usedPercent = 0; x.resetsAt = nil; x.assumedReset = true; x.money = w.money.map { .init(used: 0, cap: $0.cap) }
+            var x = w; x.usedPercent = 0; x.resetsAt = nil; x.assumedReset = true; x.money = w.money.map { .init(used: 0, cap: $0.cap, currency: $0.currency) }
             return x
         }
         return s
@@ -203,6 +219,11 @@ struct ProviderStatus {
         b.sharedWith = "Grok"
         // Either one knowing on-demand use is uncapped holds for both.
         if g.onDemandUncapped || b.onDemandUncapped { g.onDemandUncapped = true; b.onDemandUncapped = true }
+        if let bal = g.paidBalance ?? b.paidBalance {
+            g.paidBalance = bal; b.paidBalance = bal
+            // The shared section shows Grok's note, so a balance only Grok Bot reports is said there too.
+            if g.error == nil, !(g.note ?? "").contains("Prepaid") { g.note = [g.note, "\(bal) balance"].compactMap { $0 }.joined(separator: " · ") }
+        }
         out[gi] = g; out[bi] = b
         return out
     }
@@ -830,6 +851,14 @@ extension MuseProvider {
         return out
     }
 
+    /// The full allowance a refused request points to. A reset more than six hours after the refusal can't be the
+    /// 5-hour window, so it's the weekly one, under the label Muse's own figures use (and its history continues).
+    static func exhausted(reset: Date, seen: Date) -> UsageWindow {
+        reset.timeIntervalSince(seen) > 6 * 3600
+            ? UsageWindow(label: "Weekly", usedPercent: 100, resetsAt: reset, windowSeconds: oneWeek)
+            : UsageWindow(label: "Usage window", usedPercent: 100, resetsAt: reset)
+    }
+
     func lastQuotaExhausted() -> (Date, Date)? {
         let root = home(".local/share/muse/sessions")
         guard let e = FileManager.default.enumerator(atPath: root) else { return nil }
@@ -1080,12 +1109,20 @@ struct MuseProvider: Provider {
     let short = "M"
 
     func fetch() -> ProviderStatus {
+        var st = figures()
+        // Muse's saved sign-in has a subscription flag, but it isn't kept current (it said false while Muse was
+        // refusing requests over the subscription's own quota). It's only a fallback plan name, used when there's no
+        // tier from the server and no sign of a quota.
+        if st.missing == nil, st.plan == nil, let ad = FileManager.default.contents(atPath: home(".config/muse/auth.json")), let ao = try? json(ad),
+           let a = ((ao["providers"] as? [String: Any])?["meta"] as? [String: Any])?["subs_active"] as? Bool, a || st.windows.isEmpty {
+            st.plan = a ? "Subscribed" : "No subscription"
+        }
+        return st
+    }
+
+    private func figures() -> ProviderStatus {
         var st = ProviderStatus(name: name, short: short, link: URL(string: "https://www.meta.ai"))
         guard let muse = Tools.find("muse") else { st.missing = "The `muse` command wasn't found. Install Muse Code and sign in."; return st }
-        if let ad = FileManager.default.contents(atPath: home(".config/muse/auth.json")), let ao = try? json(ad),
-           let meta = (ao["providers"] as? [String: Any])?["meta"] as? [String: Any] {
-            if let active = meta["subs_active"] as? Bool { st.plan = active ? "Subscribed" : "No subscription" }
-        }
         let (code, out) = run(muse, ["usage", "--json"])
         guard let line = out.split(separator: "\n").last(where: { $0.hasPrefix("{") }),
               let data = String(line).data(using: .utf8), let o = try? json(data) else {
@@ -1098,7 +1135,7 @@ struct MuseProvider: Provider {
             if let (reset, seen) = lastQuotaExhausted() {
                 if reset > Date() {
                     st.fetchedAt = seen
-                    st.windows.append(UsageWindow(label: "Subscription", usedPercent: 100, resetsAt: reset))
+                    st.windows.append(Self.exhausted(reset: reset, seen: seen))
                     st.note = "Quota exhausted — from Muse's last refused request (\(agoShort(seen)) ago)"
                     return st
                 } else if reset > Date().addingTimeInterval(-7 * 86400) {
@@ -1107,9 +1144,11 @@ struct MuseProvider: Provider {
                 }
             }
             let reason = (o["reason"] as? String) ?? ""
-            st.note = reason == "server_sent_no_usage"
-                ? "Figures appear after your next Muse prompt; Meta only reports usage once a window has started."
-                : ((o["hint"] as? String).map(redacted) ?? "No usage data")
+            switch reason {
+            case "server_sent_no_usage": st.note = "Figures appear after your next Muse prompt; Meta only reports usage once a window has started."
+            case "no_allowance": st.note = "Muse reports no allowance for this account right now. Figures appear after your next Muse prompt if there is one."
+            default: st.note = (o["hint"] as? String).map(redacted) ?? "No usage data"
+            }
             return st
         }
         // When the figures were taken. Without a time they count as current, so an older refusal can't override them.
@@ -1117,7 +1156,7 @@ struct MuseProvider: Provider {
         let asOf = (allowance["asOfMs"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) }.map { min($0, now) } ?? now
         if let (reset, seen) = lastQuotaExhausted(), seen > asOf, reset > Date() {
             st.fetchedAt = seen
-            st.windows.append(UsageWindow(label: "Subscription", usedPercent: 100, resetsAt: reset))
+            st.windows.append(Self.exhausted(reset: reset, seen: seen))
             st.note = "Quota exhausted — from Muse's last refused request (\(agoShort(seen)) ago)"
             if let plan = allowance["tier"] as? String { st.plan = plan }
             return st
@@ -1254,6 +1293,26 @@ extension ClaudeProvider {
             if parts.count > 1 { st.note = "This week: " + parts.joined(separator: " · ") }
         }
         if st.windows.isEmpty { st.error = "The usage reply had no limits in it; its format may have changed. Try Check for Updates." }
+        if let x = o["extra_usage"] as? [String: Any] { extraUsage(x, into: &st) }
+    }
+
+    /// Claude's extra usage: pay-as-you-go once the plan's limits are reached, when it's switched on. Amounts come
+    /// in the currency's minor units (`decimal_places`, 2 when not given), against an optional monthly limit.
+    static func extraUsage(_ x: [String: Any], into st: inout ProviderStatus) {
+        guard x["is_enabled"] as? Bool == true, x["user_disabled"] as? Bool != true else { return }
+        let scale = pow(10, (x["decimal_places"] as? Double) ?? 2)
+        let used = ((x["used_credits"] as? Double) ?? 0) / scale
+        let currency = (x["currency"] as? String).flatMap { $0.isEmpty ? nil : $0.uppercased() } ?? "USD"
+        let reached = x["spend_limit_reached"] as? Bool == true
+        if let limit = (x["monthly_limit"] as? Double).map({ $0 / scale }), limit > 0 {
+            let pct = reached ? 100 : (x["utilization"] as? Double) ?? used / limit * 100
+            st.windows.append(UsageWindow(label: "Extra usage", usedPercent: min(100, max(0, pct)), resetsAt: nil, kind: .spend,
+                                          money: .init(used: used, cap: limit, currency: currency)))
+        } else if !reached {
+            st.onDemandUncapped = true
+            let m = UsageWindow.Money(used: used, cap: 0, currency: currency)
+            st.note = [st.note, "Extra usage is on with no monthly limit" + (used > 0 ? ", \(dollars(used, m.symbol)) so far" : "")].compactMap { $0 }.joined(separator: " · ")
+        }
     }
 }
 
@@ -1278,12 +1337,19 @@ extension CodexProvider {
         var notes: [String] = []
         if let rl = o["rate_limit"] as? [String: Any], rl["limit_reached"] as? Bool == true { notes.append("Limit reached") }
         if let cr = o["credits"] as? [String: Any] {
-            if cr["unlimited"] as? Bool == true { notes.append("Unlimited credits") }
-            else if cr["has_credits"] as? Bool == true, let bal = cr["balance"] as? String { notes.append("Credits: \(bal)") }
-            if cr["overage_limit_reached"] as? Bool == true { notes.append("overage limit reached") }
+            let overLimit = cr["overage_limit_reached"] as? Bool == true
+            // Credits keep Codex working once its limits are reached, unless their own overage limit has been hit.
+            if cr["unlimited"] as? Bool == true { notes.append("Unlimited credits"); st.onDemandUncapped = !overLimit }
+            else if cr["has_credits"] as? Bool == true, let bal = (cr["balance"] as? String) ?? (cr["balance"] as? Double).map({ String(format: "%g", $0) }) {
+                notes.append("Credits: \(bal)")
+                if !overLimit, (Double(bal) ?? 1) > 0 { st.paidBalance = "\(bal) credits" }
+            }
+            if overLimit { notes.append("overage limit reached") }
         }
         if let rc = o["rate_limit_reset_credits"] as? [String: Any], let n = rc["available_count"] as? Int, n > 0 { notes.append("\(n) early limit reset\(n == 1 ? "" : "s") left, to use from Codex's usage page") }
-        if let sc = o["spend_control"] as? [String: Any], sc["reached"] as? Bool == true { notes.append("spend control reached") }
+        if let sc = o["spend_control"] as? [String: Any], sc["reached"] as? Bool == true {
+            notes.append("spend control reached"); st.paidBalance = nil; st.onDemandUncapped = false
+        }
         if st.windows.isEmpty && !notes.contains("Unlimited credits") {
             st.error = "The usage reply had no limits in it; its format may have changed. Try Check for Updates."
         }
@@ -1324,7 +1390,7 @@ extension GrokProvider {
         let cap = val("onDemandCap")
         if cap > 0 { st.windows.append(UsageWindow(label: "Pay-as-you-go", usedPercent: min(100, val("onDemandUsed") / cap * 100), resetsAt: periodEnd, kind: .spend)) }
         let prepaid = val("prepaidBalance")
-        if prepaid > 0 { st.note = String(format: "Prepaid balance: %.2f", prepaid) }
+        if prepaid > 0 { st.note = "Prepaid balance: \(dollars(prepaid))"; st.paidBalance = "\(dollars(prepaid)) prepaid" }
     }
 
     /// Parses the result of the unified CLI's `_x.ai/account/usage`: kind "planUsage" carries the plan, the period
@@ -1366,6 +1432,10 @@ extension GrokBotProvider {
             st.windows.append(UsageWindow(label: "Included usage", usedPercent: min(max(pct, 0), 100), resetsAt: reset, windowSeconds: oneWeek))
         }
         onDemand(usage["onDemand"] as? [String: Any], into: &st)
+        if let cents = usage["prepaidBalanceCents"] as? Double, cents > 0 {
+            st.paidBalance = "\(dollars(cents / 100)) prepaid"
+            st.note = [st.note, "Prepaid balance: \(dollars(cents / 100))"].compactMap { $0 }.joined(separator: " · ")
+        }
         if !st.windows.contains(where: \.headline) { st.error = "Grok Bot's saved reading had no allowance figure Leeway recognises; its format may have changed. Try Check for Updates." }
         return []
     }
@@ -1497,7 +1567,7 @@ func absolute(_ d: Date) -> String {
 }
 
 /// "$32" or "$7.40": whole dollars once there's no room for cents.
-func dollars(_ v: Double) -> String { v >= 100 || v == v.rounded() ? String(format: "$%.0f", v) : String(format: "$%.2f", v) }
+func dollars(_ v: Double, _ symbol: String = "$") -> String { symbol + (v >= 100 || v == v.rounded() ? String(format: "%.0f", v) : String(format: "%.2f", v)) }
 
 /// The header's one-line verdict on a tool, and its colour. Shared by the dropdown, tooltip and alerts.
 func verdict(_ s: ProviderStatus) -> (text: String, color: NSColor)? {
@@ -1505,7 +1575,8 @@ func verdict(_ s: ProviderStatus) -> (text: String, color: NSColor)? {
     case .blocked(let until):
         return (until.map { "full · " + backIn($0) } ?? "full", .systemRed)
     case .paidOnly:
-        if let m = s.windows.first(where: { $0.kind == .spend })?.money { return ("paying · \(dollars(m.used)) of \(dollars(m.cap))", warningOrange) }
+        if let m = s.windows.first(where: { $0.kind == .spend && !$0.isFull })?.money { return ("paying · \(dollars(m.used, m.symbol)) of \(dollars(m.cap, m.symbol))", warningOrange) }
+        if let b = s.paidBalance { return ("paying · \(b) left", warningOrange) }
         return ("paying on-demand", warningOrange)
     case .available:
         return nil
@@ -1540,6 +1611,8 @@ class LinkRowView: NSView {
 
 final class HeaderRowView: LinkRowView {
     let status: ProviderStatus
+    /// Tools drawing on this one's allowance, shown in its header ("Grok · Grok Bot") instead of a section each.
+    let sharers: [String]
     /// The header's right-hand words, shared by drawing and VoiceOver so the two can't disagree.
     static func state(_ s: ProviderStatus) -> (text: String, color: NSColor, figure: Bool) {
         if s.windows.isEmpty && s.error == nil { return s.needsSetup ? ("setup needed", warningOrange, false) : ("no figures yet", .secondaryLabelColor, false) }
@@ -1555,14 +1628,15 @@ final class HeaderRowView: LinkRowView {
         if let h = s.headline { return (String(format: "%.0f%% %@", shownPercent(h), percentWord), Brand.usage(h), true) }
         return ("no data", .secondaryLabelColor, false)
     }
-    init(_ st: ProviderStatus) {
+    init(_ st: ProviderStatus, sharers: [String] = []) {
         status = st
+        self.sharers = sharers
         super.init(frame: NSRect(x: 0, y: 0, width: menuWidth, height: 28))
         link = st.link
         toolTip = [st.link.map { $0.isFileURL ? "Open \(st.name)" : "Open \($0.host ?? "usage page")" }, st.account.map { "Signed in as \($0)" }].compactMap { $0 }.joined(separator: "\n").nilIfEmpty
         setAccessibilityElement(true)
         setAccessibilityRole(st.link == nil ? .staticText : .button)
-        setAccessibilityLabel([st.name, st.plan, Self.state(st).text.replacingOccurrences(of: "%", with: " percent")].compactMap { $0 }.joined(separator: ", "))
+        setAccessibilityLabel([([st.name] + sharers).joined(separator: " and "), st.plan, Self.state(st).text.replacingOccurrences(of: "%", with: " percent")].compactMap { $0 }.joined(separator: ", "))
     }
     required init?(coder: NSCoder) { fatalError() }
     override func draw(_ dirtyRect: NSRect) {
@@ -1576,7 +1650,7 @@ final class HeaderRowView: LinkRowView {
             Brand.color(status.short).setFill()
             NSBezierPath(ovalIn: NSRect(x: rowInset + 3, y: 10, width: 8, height: 8)).fill()
         }
-        let name = NSAttributedString(string: status.name, attributes: [.font: NSFont.boldSystemFont(ofSize: 13), .foregroundColor: NSColor.labelColor])
+        let name = NSAttributedString(string: ([status.name] + sharers).joined(separator: " · "), attributes: [.font: NSFont.boldSystemFont(ofSize: 13), .foregroundColor: NSColor.labelColor])
         name.draw(at: NSPoint(x: rowInset + 21, y: 6))
         let x = rowInset + 21 + name.size().width + 7
         let small = NSFont.systemFont(ofSize: 11)
@@ -1612,19 +1686,19 @@ final class UsageRowView: NSView {
             if let out = w.projectedRunOut() { tip.append("At this rate it runs out \(absolute(out)), before it resets") }
             else if e >= 0.1 { tip.append("At this rate it lasts until it resets") }
         }
-        if let m = w.money { tip.append("\(dollars(m.used)) spent of a \(dollars(m.cap)) cap") }
+        if let m = w.money { tip.append("\(dollars(m.used, m.symbol)) spent of a \(dollars(m.cap, m.symbol)) cap") }
         toolTip = tip.joined(separator: "\n").nilIfEmpty
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
         let figure = w.assumedReset ? "reset" : String(format: "%.0f percent %@", shownPercent(w.usedPercent), percentWord)
         let pace = w.projectedRunOut().map { ", at this rate runs out \(absolute($0))" } ?? ""
-        setAccessibilityLabel("\(w.label): \(figure)" + (w.resetsAt.map { ", resets \(absolute($0))" } ?? "") + pace + (w.money.map { ", \(dollars($0.used)) of \(dollars($0.cap))" } ?? ""))
+        setAccessibilityLabel("\(w.label): \(figure)" + (w.resetsAt.map { ", resets \(absolute($0))" } ?? "") + pace + (w.money.map { ", \(dollars($0.used, $0.symbol)) of \(dollars($0.cap, $0.symbol))" } ?? ""))
     }
     required init?(coder: NSCoder) { fatalError() }
 
     static func dollarText(_ m: UsageWindow.Money, compact: Bool) -> String {
-        guard compact else { return "\(dollars(m.used)) / \(dollars(m.cap))" }
-        func k(_ v: Double) -> String { v >= 1000 ? String(format: "$%.1fk", v / 1000).replacingOccurrences(of: ".0k", with: "k") : dollars(v) }
+        guard compact else { return "\(dollars(m.used, m.symbol)) / \(dollars(m.cap, m.symbol))" }
+        func k(_ v: Double) -> String { v >= 1000 ? m.symbol + String(format: "%.1fk", v / 1000).replacingOccurrences(of: ".0k", with: "k") : dollars(v, m.symbol) }
         return "\(k(m.used))/\(k(m.cap))"
     }
     static func resetText(_ d: Date) -> String { d.timeIntervalSinceNow < 60 ? "↻ resetting…" : "↻ " + relative(d) }
@@ -1768,6 +1842,25 @@ func historyLabels(_ s: ProviderStatus) -> [String] {
     return wide.isEmpty ? s.headlineWindows.max { $0.usedPercent < $1.usedPercent }.map { [$0.label] } ?? [] : wide.map(\.label)
 }
 
+/// Where each tool sells usage beyond its plan: Claude's extra usage, Codex credits, Grok's on-demand use and
+/// Grok Bot's (Cursor's) on-demand settings. Tools that don't sell it have no entry.
+let buyMorePage: [String: URL] = [
+    "Claude": URL(string: "https://claude.ai/settings/usage")!,
+    "Codex": URL(string: "https://chatgpt.com/codex/settings/usage")!,
+    "Grok": URL(string: "https://grok.com/?_s=usage")!,
+    "Grok Bot": URL(string: "https://cursor.com/dashboard")!,
+]
+
+/// The tools that get a section of their own, each with any tools that share its allowance. A tool sharing another's
+/// is folded into that one's section while the other has working figures; otherwise it keeps its own.
+func sections(_ statuses: [ProviderStatus]) -> [(status: ProviderStatus, sharers: [String])] {
+    func folded(_ s: ProviderStatus) -> Bool {
+        guard let p = s.sharedWith else { return false }
+        return statuses.contains { $0.name == p && $0.missing == nil && $0.error == nil && !$0.windows.isEmpty }
+    }
+    return statuses.filter { !folded($0) }.map { s in (s, statuses.filter { $0.sharedWith == s.name && folded($0) }.map(\.name)) }
+}
+
 /// Whether any of these tools is recording history but has no finished week to show yet: the menu then says once,
 /// at the bottom, when past weeks appear, rather than a row under each tool.
 func historyAwaited(_ statuses: [ProviderStatus], history: UsageHistory.Store) -> Bool {
@@ -1776,18 +1869,27 @@ func historyAwaited(_ statuses: [ProviderStatus], history: UsageHistory.Store) -
 
 /// `firstWeekRows`: also the "shown from" row under an allowance with no finished week yet (normally left to the
 /// single line from `historyAwaited`).
-func providerRows(_ s: ProviderStatus, history: UsageHistory.Store = [:], firstWeekRows: Bool = false) -> [NSView] {
-    var rows: [NSView] = [HeaderRowView(s)]
+func providerRows(_ s: ProviderStatus, history: UsageHistory.Store = [:], firstWeekRows: Bool = false, sharers: [String] = []) -> [NSView] {
+    var rows: [NSView] = [HeaderRowView(s, sharers: sharers)]
     let capInReserve = s.availability == .available
     let withHistory = historyLabels(s)
     for w in s.windows {
         rows.append(UsageRowView(w, quiet: w.kind == .spend && capInReserve))
+        // Running out well before the reset, at the pace so far: said in the row, not only on hover. Only on
+        // current figures, since an old reading's pace says nothing about now.
+        if s.error == nil, !s.uncertain(), let out = w.runOutWarning() {
+            rows.append(NoteRowView("At this pace, full in \(relative(out)) (\(absolute(out)))", color: warningOrange, maxLines: 1))
+        }
         if withHistory.contains(w.label), let h = HistoryRowView.make(history[UsageHistory.key(s.name, w.label)]),
            firstWeekRows || h.firstShows == nil { rows.append(h) }
     }
     if capInReserve, s.windows.contains(where: { $0.kind == .spend && $0.isFull }) {
         let back = s.headlineWindows.compactMap(\.resetsAt).max().map { " until it resets in \(relative($0))" } ?? ""
         rows.append(NoteRowView("On-demand cap is used up. Included usage still has room; once that runs out, \(s.name) stops\(back).", maxLines: 2))
+    }
+    // Full, with nothing bought to carry on with: where to buy more, for tools that sell it.
+    if case .blocked = s.availability, s.error == nil, let buy = buyMorePage[s.name] {
+        rows.append(NoteRowView("Need it sooner? Buy more usage at \(buy.host ?? "its usage page") ›", link: buy, maxLines: 1))
     }
     let lines = s.windows.isEmpty ? 4 : 2   // a setup instruction is worth its full length
     if let e = s.error { rows.append(NoteRowView(e, color: warningOrange, link: s.link, maxLines: lines)) }
@@ -2203,8 +2305,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
         // Providers with figures first, then the ones still waiting on something, kept to a line or two each.
         let shown = statuses.filter { $0.missing == nil }
-        for s in shown.filter({ !$0.windows.isEmpty }) + shown.filter({ $0.windows.isEmpty }) {
-            for v in providerRows(s, history: UsageHistory.enabled ? history : [:]) {
+        for (s, sharers) in sections(shown.filter({ !$0.windows.isEmpty }) + shown.filter({ $0.windows.isEmpty })) {
+            for v in providerRows(s, history: UsageHistory.enabled ? history : [:], sharers: sharers) {
                 let mi = NSMenuItem(); mi.view = v
                 // A row that opens something takes an action, so the arrow keys can reach it and Return opens it.
                 if let link = (v as? LinkRowView)?.link { mi.action = #selector(openLink); mi.target = self; mi.representedObject = link }
@@ -2359,34 +2461,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     /// alerts once per allowance period, remembered across restarts.
     func postAlerts(previous: [ProviderStatus], current: [ProviderStatus]) {
         guard limitAlerts else { return }
+        let center = UNUserNotificationCenter.current()
+        for a in Self.alerts(previous: previous, current: current) {
+            let c = UNMutableNotificationContent(); c.title = a.title; c.body = a.body; c.sound = .default
+            center.add(UNNotificationRequest(identifier: "leeway.\(a.id)", content: c, trigger: nil))
+        }
+    }
+
+    /// What changed between two refreshes that's worth a notification. A tool sharing another's allowance (Grok Bot
+    /// on Grok's) gets no alerts of its own while that one is working: the one alert names both. `defaults` records
+    /// the 90% alert per allowance period, so it isn't repeated across restarts.
+    static func alerts(previous: [ProviderStatus], current: [ProviderStatus], defaults: UserDefaults = .standard) -> [(id: String, title: String, body: String)] {
         var out: [(id: String, title: String, body: String)] = []
-        for s in current where s.missing == nil && s.staleSince == nil && !s.windows.isEmpty {
+        for (s, sharers) in sections(current) where s.missing == nil && s.staleSince == nil && !s.windows.isEmpty {
             guard let p = previous.first(where: { $0.short == s.short }), !p.windows.isEmpty else { continue }
+            let name = ([s.name] + sharers).joined(separator: " and ")
+            let are = sharers.isEmpty ? "is" : "are"
             if let h = s.headline, let ph = p.headline, ph < 90, h >= 90, h < 99.5 {
                 let reset = s.headlineWindows.compactMap(\.resetsAt).max()
                 let key = "alerted.\(s.short).90"
                 let period = reset.map { String(Int($0.timeIntervalSince1970 / 3600)) } ?? "none"
-                if UserDefaults.standard.string(forKey: key) != period {
-                    UserDefaults.standard.set(period, forKey: key)
-                    out.append(("\(s.short).90", "\(s.name) is at \(Int(h))%", reset.map { "Its allowance resets in \(relative($0)), on \(absolute($0))." } ?? "Nearly at its limit."))
+                if defaults.string(forKey: key) != period {
+                    defaults.set(period, forKey: key)
+                    out.append(("\(s.short).90", "\(name) \(are) at \(Int(h))%", reset.map { "The allowance resets in \(relative($0)), on \(absolute($0))." } ?? "Nearly at the limit."))
                 }
             }
             switch (p.availability, s.availability) {
             case (.available, .blocked(let until)), (.paidOnly, .blocked(let until)):
-                out.append(("\(s.short).state", "\(s.name) is full", until.map { "Back in \(relative($0)), at \(absolute($0))." } ?? "It's at its limit."))
+                out.append(("\(s.short).state", "\(name) \(are) full", until.map { "Back in \(relative($0)), at \(absolute($0))." } ?? "At the limit."))
             case (.blocked, .available), (.blocked, .paidOnly):
-                out.append(("\(s.short).state", "\(s.name) is available again", s.headline.map { String(format: "%.0f%% of its allowance used.", $0) } ?? ""))
+                out.append(("\(s.short).state", "\(name) \(are) available again", s.headline.map { String(format: "%.0f%% of the allowance used.", $0) } ?? ""))
             case (.available, .paidOnly):
                 let m = s.windows.first(where: { $0.kind == .spend })?.money
-                out.append(("\(s.short).state", "\(s.name) is now spending on-demand money", m.map { "\(dollars($0.used)) of a \(dollars($0.cap)) cap so far." } ?? "Its included allowance is used up."))
+                out.append(("\(s.short).state", "\(name) \(sharers.isEmpty ? "is" : "are") now spending on-demand money", m.map { "\(dollars($0.used, $0.symbol)) of a \(dollars($0.cap, $0.symbol)) cap so far." } ?? "The included allowance is used up."))
             default: break
             }
         }
-        let center = UNUserNotificationCenter.current()
-        for a in out {
-            let c = UNMutableNotificationContent(); c.title = a.title; c.body = a.body; c.sound = .default
-            center.add(UNNotificationRequest(identifier: "leeway.\(a.id)", content: c, trigger: nil))
-        }
+        return out
     }
 
     @objc func openLink(_ sender: NSMenuItem) {
@@ -2768,8 +2879,8 @@ if let i = CommandLine.arguments.firstIndex(of: "--render-preview"), i + 1 < Com
     let dark = CommandLine.arguments.contains("--dark")
     let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
     var rows: [NSView] = []
-    for st in ordered {
-        rows += providerRows(st, history: history)
+    for (st, sharers) in sections(ordered) {
+        rows += providerRows(st, history: history, sharers: sharers)
         let sep = NSBox(frame: NSRect(x: 0, y: 0, width: menuWidth, height: 9)); sep.boxType = .custom; sep.borderWidth = 0; sep.fillColor = .clear
         let line = NSBox(frame: NSRect(x: rowInset, y: 4, width: menuWidth - rowInset * 2, height: 1)); line.boxType = .custom; line.borderWidth = 0; line.fillColor = .separatorColor
         sep.addSubview(line); rows.append(sep)
@@ -2853,20 +2964,26 @@ enum UsageExport {
                         "elapsed_percent": w.elapsed(at: generated).map { round1($0 * 100) } as Any? ?? NSNull(),
                         "projected_run_out_at": isoString(w.projectedRunOut(at: generated)), "assumed_reset": w.assumedReset,
                         "group": w.group as Any? ?? NSNull()]
-                    if let m = w.money { o["spend_usd"] = m.used; o["cap_usd"] = m.cap }
+                    // spend_usd / cap_usd only when it is USD, so they never mean another currency; the amount
+                    // fields carry any currency.
+                    if let m = w.money {
+                        o["spend_amount"] = m.used; o["cap_amount"] = m.cap; o["currency"] = m.currency
+                        if m.currency == "USD" { o["spend_usd"] = m.used; o["cap_usd"] = m.cap }
+                    }
                     return o
                 },
                 "message": (s.missing ?? s.error ?? s.note) as Any? ?? NSNull(),
                 "data_as_of": isoString(s.staleSince ?? s.fetchedAt),
                 "shared_with": s.sharedWith.map(id) as Any? ?? NSNull(),
                 "on_demand_uncapped": s.onDemandUncapped,
+                "paid_balance": s.paidBalance as Any? ?? NSNull(),
             ]
         }
         providers += allProviders.filter { off.contains(id($0.name)) }.map { p in
             ["id": id(p.name), "name": p.name, "status": "turned_off", "plan": NSNull(), "error_kind": NSNull(), "needs_setup": false,
              "figures_current": false, "usable_now": false, "paid_only": false, "blocked_until": NSNull(), "data_age_seconds": NSNull(),
              "used_percent": NSNull(), "remaining_percent": NSNull(), "resets_at": NSNull(), "windows": [] as [Any],
-             "message": "Turned off in Leeway's Settings › Tools", "data_as_of": NSNull(), "shared_with": NSNull(), "on_demand_uncapped": false]
+             "message": "Turned off in Leeway's Settings › Tools", "data_as_of": NSNull(), "shared_with": NSNull(), "on_demand_uncapped": false, "paid_balance": NSNull()]
         }
         return ["schema_version": schemaVersion, "app": productName, "version": appVersion, "generated_at": isoString(generated), "providers": providers]
     }
@@ -2910,10 +3027,12 @@ enum UsageExport {
             st.needsSetup = p["needs_setup"] as? Bool ?? false
             st.sharedWith = (p["shared_with"] as? String).flatMap { sid in allProviders.first { id($0.name) == sid }?.name }
             st.onDemandUncapped = p["on_demand_uncapped"] as? Bool ?? false
+            st.paidBalance = p["paid_balance"] as? String
             st.windows = (p["windows"] as? [[String: Any]] ?? []).compactMap { w in
                 guard let l = w["label"] as? String, let u = w["used_percent"] as? Double else { return nil }
                 let kind = (w["kind"] as? String).flatMap(UsageWindow.Kind.init(rawValue:)) ?? ((w["counts_toward_headline"] as? Bool ?? true) ? .allowance : .short)
-                let money = (w["spend_usd"] as? Double).flatMap { u in (w["cap_usd"] as? Double).map { UsageWindow.Money(used: u, cap: $0) } }
+                let money = ((w["spend_amount"] ?? w["spend_usd"]) as? Double).flatMap { u in ((w["cap_amount"] ?? w["cap_usd"]) as? Double).map {
+                    UsageWindow.Money(used: u, cap: $0, currency: w["currency"] as? String ?? "USD") } }
                 return UsageWindow(label: l, usedPercent: u, resetsAt: iso(w["resets_at"] as? String), kind: kind, windowSeconds: w["window_seconds"] as? Double, money: money,
                                    assumedReset: w["assumed_reset"] as? Bool ?? false, scoped: w["per_model"] as? Bool ?? false, group: w["group"] as? String)
             }
@@ -3387,7 +3506,7 @@ enum SelfTest {
         check(k.plan == "SuperGrok Heavy", "grok plan")
         check(k.windows.map(\.label) == ["Weekly limit", "Pay-as-you-go"] && k.windows.map(\.usedPercent) == [0, 50], "grok windows \(k.windows.map(\.usedPercent))")
         check(k.headline == 0, "grok headline ignores pay-as-you-go")
-        check(k.note == "Prepaid balance: 3.50", "grok prepaid note")
+        check(k.note == "Prepaid balance: $3.50" && k.paidBalance == "$3.50 prepaid", "grok prepaid note")
 
         // Grok Bot: on-demand cap shown but never the headline.
         var b = blank("Grok Bot")
@@ -3685,7 +3804,79 @@ enum SelfTest {
         try? UsageExport.data(ProviderStatus.linkShared([sh("Grok", 10), sh("Grok Bot", 4)]).map { var x = $0; x.onDemandUncapped = true; return x }).write(to: sURL)
         let sBack = UsageExport.load(from: sURL); try? FileManager.default.removeItem(at: sURL)
         check(sBack.first { $0.name == "Grok Bot" }?.sharedWith == "Grok" && sBack.allSatisfy(\.onDemandUncapped), "snapshot keeps the shared allowance and uncapped on-demand")
+        var botPaid = sh("Grok Bot", 4); botPaid.paidBalance = "$50 prepaid"
+        let paidLink = ProviderStatus.linkShared([sh("Grok", 10), botPaid])
+        check(paidLink[0].paidBalance == "$50 prepaid" && paidLink[0].note?.contains("$50 prepaid balance") == true, "Grok's section shows Grok Bot's prepaid balance \(paidLink[0].note ?? "")")
         check(UsageExport.knownIDs.contains("antigravity") && UsageExport.knownIDs.contains("grok-bot"), "MCP errors list every tool \(UsageExport.knownIDs)")
+
+        // 1.4.2: running out at this pace is said in the menu, only when it's well before the reset.
+        let weekIn = Date().addingTimeInterval(2 * 86400 + 20 * 3600)
+        let hot = UsageWindow(label: "Weekly limit", usedPercent: 96, resetsAt: weekIn, windowSeconds: oneWeek)
+        let close = UsageWindow(label: "Gemini weekly", usedPercent: 61, resetsAt: Date().addingTimeInterval(2 * 86400 + 19 * 3600), windowSeconds: oneWeek)
+        let hotOut = hot.runOutWarning()
+        check(hotOut != nil && hotOut!.timeIntervalSinceNow < 6 * 3600 && close.runOutWarning() == nil, "run-out warning only well before the reset \(String(describing: hotOut))")
+        let earlyWeek = UsageWindow(label: "Weekly Fable", usedPercent: 27, resetsAt: Date().addingTimeInterval(5 * 86400 + 19 * 3600), windowSeconds: oneWeek)
+        check(earlyWeek.projectedRunOut() != nil && earlyWeek.runOutWarning() == nil, "no run-out line before a quarter of the window has gone")
+        func noteTexts(_ rows: [NSView]) -> [String] { rows.compactMap { ($0 as? NoteRowView)?.text.string } }
+        let hotRows = noteTexts(providerRows(ProviderStatus(name: "Grok", short: "K", windows: [hot])))
+        var hotOld = ProviderStatus(name: "Grok", short: "K", windows: [hot]); hotOld.staleSince = Date().addingTimeInterval(-7200)
+        check(hotRows.contains { $0.hasPrefix("At this pace, full in ") } && !noteTexts(providerRows(hotOld)).contains { $0.hasPrefix("At this pace") },
+              "the menu says when a tool runs out at this pace, not on old figures \(hotRows)")
+
+        // One section and one alert for a shared allowance.
+        let secs = sections(linked)
+        check(secs.map(\.status.name) == ["Grok", "Codex"] && secs[0].sharers == ["Grok Bot"], "Grok Bot folds into Grok's section \(secs.map(\.status.name))")
+        check(sections(fromBot).count == 2, "a failing Grok doesn't hide Grok Bot's figures")
+        let hdr = providerRows(linked[0], sharers: ["Grok Bot"]).first as? HeaderRowView
+        check(hdr?.accessibilityLabel()?.hasPrefix("Grok and Grok Bot") == true, "the folded header names both \(hdr?.accessibilityLabel() ?? "")")
+        let suite = "leeway-selftest-\(getpid())", tdefs = UserDefaults(suiteName: suite)!
+        let before = ProviderStatus.linkShared([sh("Grok", 85), sh("Grok Bot", 85)]), after = ProviderStatus.linkShared([sh("Grok", 92), sh("Grok Bot", 92)])
+        let al = AppDelegate.alerts(previous: before, current: after, defaults: tdefs)
+        tdefs.removePersistentDomain(forName: suite)
+        check(al.count == 1 && al[0].title == "Grok and Grok Bot are at 92%", "one alert for a shared allowance \(al.map(\.title))")
+
+        // Bought usage. Claude's extra usage: a capped monthly budget in the account's currency, or no limit.
+        var cx = blank("Claude")
+        ClaudeProvider.extraUsage(obj(#"{"is_enabled":true,"monthly_limit":5000,"used_credits":1234,"utilization":24.68,"currency":"GBP","decimal_places":2,"spend_limit_reached":false}"#), into: &cx)
+        let cxm = cx.windows.first?.money
+        check(cx.windows.first?.label == "Extra usage" && cx.windows.first?.kind == .spend && cxm?.used == 12.34 && cxm?.cap == 50 && cxm?.symbol == "£"
+              && UsageRowView.dollarText(cxm!, compact: false) == "£12.34 / £50", "claude extra usage, in pounds \(String(describing: cxm))")
+        var cfull = blank("Claude"); cfull.windows = [UsageWindow(label: "Weekly (all)", usedPercent: 100, resetsAt: nil)]
+        ClaudeProvider.extraUsage(obj(#"{"is_enabled":true,"monthly_limit":5000,"used_credits":1234,"currency":"GBP","decimal_places":2}"#), into: &cfull)
+        check(cfull.availability == .paidOnly && verdict(cfull)?.text == "paying · £12.34 of £50", "claude full with extra usage left is paying \(verdict(cfull)?.text ?? "")")
+        var cnolimit = blank("Claude"); ClaudeProvider.extraUsage(obj(#"{"is_enabled":true,"monthly_limit":null,"used_credits":250,"currency":"USD"}"#), into: &cnolimit)
+        var coff = blank("Claude"); ClaudeProvider.extraUsage(obj(#"{"is_enabled":false,"monthly_limit":null,"used_credits":null}"#), into: &coff)
+        check(cnolimit.onDemandUncapped && cnolimit.note == "Extra usage is on with no monthly limit, $2.50 so far" && coff.windows.isEmpty && !coff.onDemandUncapped && coff.note == nil,
+              "claude extra usage with no limit, and switched off \(cnolimit.note ?? "")")
+        // Codex credits carry on past a full week; their overage limit or a spend control stops them.
+        var xc = blank("Codex")
+        CodexProvider.parse(obj(#"{"plan_type":"pro","rate_limit":{"limit_reached":true,"secondary_window":{"used_percent":100,"limit_window_seconds":604800,"reset_at":1893456000}},"credits":{"has_credits":true,"balance":"120","unlimited":false}}"#), into: &xc)
+        check(xc.paidBalance == "120 credits" && xc.availability == .paidOnly && verdict(xc)?.text == "paying · 120 credits left", "codex credits after a full week \(verdict(xc)?.text ?? "")")
+        var xOver = blank("Codex")
+        CodexProvider.parse(obj(#"{"rate_limit":{"secondary_window":{"used_percent":100,"limit_window_seconds":604800,"reset_at":1893456000}},"credits":{"has_credits":true,"balance":"120","overage_limit_reached":true}}"#), into: &xOver)
+        check(xOver.paidBalance == nil && { if case .blocked = xOver.availability { return true }; return false }(), "codex credits past their overage limit don't count")
+        // Grok Bot's prepaid balance; agents see it, and the snapshot keeps it and any currency.
+        var bp = blank("Grok Bot")
+        _ = GrokBotProvider.parse(usage: obj(#"{"percentUsed":100,"nextResetMs":1893456000000,"grokPlanLabel":"Grok Bot Plan","prepaidBalanceCents":500}"#), into: &bp)
+        check(bp.paidBalance == "$5 prepaid" && bp.availability == .paidOnly, "grokbot prepaid balance \(bp.paidBalance ?? "")")
+        let pURL = URL(fileURLWithPath: NSTemporaryDirectory() + "leeway-paid-\(getpid()).json")
+        try? UsageExport.data([cx, bp]).write(to: pURL)
+        let pj = (try? JSONSerialization.jsonObject(with: Data(contentsOf: pURL))) as? [String: Any]
+        let pBack = UsageExport.load(from: pURL); try? FileManager.default.removeItem(at: pURL)
+        let pw = ((pj?["providers"] as? [[String: Any]])?.first?["windows"] as? [[String: Any]])?.first
+        check(pw?["currency"] as? String == "GBP" && pw?["spend_amount"] as? Double == 12.34 && pw?["spend_usd"] == nil, "non-USD spend isn't labelled USD \(pw ?? [:])")
+        check(pBack.first?.windows.first?.money?.currency == "GBP" && pBack.last?.paidBalance == "$5 prepaid", "snapshot keeps the currency and the prepaid balance")
+        // Full with nothing bought: where to buy more, for tools that sell it.
+        let fullClaude = ProviderStatus(name: "Claude", short: "C", windows: [UsageWindow(label: "Weekly (all)", usedPercent: 100, resetsAt: Date().addingTimeInterval(86400))])
+        let buyRow = providerRows(fullClaude).compactMap { $0 as? NoteRowView }.first { $0.text.string.hasPrefix("Need it sooner?") }
+        check(buyRow?.link?.host == "claude.ai" && !noteTexts(providerRows(cfull)).contains { $0.hasPrefix("Need it sooner?") }
+              && !noteTexts(providerRows(ProviderStatus(name: "Muse", short: "M", windows: [UsageWindow(label: "Weekly", usedPercent: 100, resetsAt: nil)]))).contains { $0.hasPrefix("Need it sooner?") },
+              "a full tool links to buying more; not while paying, and not for tools that don't sell it")
+
+        // Muse: a refusal days before its reset is the weekly allowance; Muse's saved subscription flag isn't the plan.
+        let seenAt = Date()
+        check(MuseProvider.exhausted(reset: seenAt.addingTimeInterval(3 * 86400), seen: seenAt).label == "Weekly"
+              && MuseProvider.exhausted(reset: seenAt.addingTimeInterval(2 * 3600), seen: seenAt).label == "Usage window", "muse full row is labelled by its window")
         var assumed = mb("Assumed", 0); assumed.windows[0].assumedReset = true
         check(assumed.uncertain() && !current.uncertain(), "an assumed reset isn't a current figure")
         check(HeaderRowView.state(oldLots).text.hasSuffix("old") && HeaderRowView.state(oldLots).color == .secondaryLabelColor, "old figures keep their number, in grey: \(HeaderRowView.state(oldLots).text)")

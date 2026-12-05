@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.4.2
+
+- When a tool would be full well before it resets at the pace so far, an orange
+  line under its bar says when: "At this pace, full in 2h 59m (Sat 5 Dec at
+  16:23)". It used to be only in the hover text. It waits until a quarter of the
+  window has gone, and isn't shown on old figures.
+- Grok and Grok Bot, sharing one allowance, are one section ("Grok · Grok Bot")
+  instead of two identical ones. Each keeps its own section if they stop sharing
+  or Grok's check fails.
+- Limit Alerts send one notification for a shared allowance, naming both tools,
+  instead of one from each.
+- Muse: its full allowance is labelled "Weekly" (or "Usage window" for a short
+  one), not "Subscription", and keeps its weekly history. The plan no longer says
+  "No subscription" from a flag Muse's sign-in doesn't keep current. A new "no
+  allowance" reply from Muse gets a plain note.
+- Bought usage. Claude's extra usage shows as a spend row against its monthly
+  limit, in your account's currency (or a note when it has no limit). Codex credits
+  and Grok and Grok Bot prepaid balances count too. A tool that's full but has
+  bought usage left says "paying · 120 credits left" (or the amount spent) and
+  counts as usable, rather than "full".
+- A tool that's full with nothing bought shows "Need it sooner? Buy more usage" in
+  its section, opening the vendor's own page (Claude, Codex, Grok, Grok Bot).
+- Agents see `paid_balance`, and spend rows carry `spend_amount`, `cap_amount` and
+  `currency`. `spend_usd` and `cap_usd` now appear only for USD amounts.
+
 ## 1.4.1
 
 - Grok: works again with the unified Grok CLI (2.0 and later, signed in through

@@ -21,13 +21,20 @@ Swift file you can read in a sitting.
 
 | Provider | Needs | What you see |
 |---|---|---|
-| Claude | Claude Code signed in | Weekly limits, 5-hour window, share by surface |
+| Claude | Claude Code signed in | Weekly limits, 5-hour window, share by surface, extra usage |
 | Codex | Codex CLI signed in with ChatGPT | Weekly limit, plan, credits, limit resets |
 | Gemini | Gemini CLI signed in | Per-model quota |
 | Antigravity | `agy` (Antigravity CLI) signed in | Weekly and 5-hour limits for its Gemini models and its Claude and GPT models |
 | Grok Build | `grok` CLI signed in | Weekly limit, plan, on-demand (pay-as-you-go) |
-| Grok Bot | Grok Bot desktop app | Included usage, on-demand spend against cap |
+| Grok Bot | Grok Bot desktop app | Included usage, on-demand spend against cap, prepaid balance |
 | Muse Code | `muse` CLI signed in | Weekly and 5-hour windows |
+
+**Bought usage.** Where a tool sells usage beyond its plan, Leeway shows it: Claude's
+extra usage (spend against its monthly limit, in your account's currency), Codex
+credits, and Grok's on-demand use and prepaid balance. A tool whose allowance is
+full but has bought usage left says "paying" rather than "full", and counts as
+usable. A tool that's full with nothing bought gets a "Need it sooner? Buy more
+usage" link to the vendor's own page (Claude, Codex, Grok and Grok Bot).
 
 Tools you don't have are left out, and Settings › Tools turns off any you don't
 want checked. On first launch a Setup Check window lists what
@@ -65,7 +72,7 @@ notarized. Upgrading quits Leeway; open it again from Applications.
 Releases are built by GitHub Actions from the tagged commit, with a signed build
 provenance attestation. With the GitHub CLI:
 
-    gh attestation verify Leeway-1.4.1.dmg --repo d0s1nt/leeway
+    gh attestation verify Leeway-1.4.2.dmg --repo d0s1nt/leeway
 
 `SHA256SUMS.txt` on each release lists the checksums.
 </details>
@@ -115,8 +122,10 @@ your Mac's settings.
   row underneath says what. **"no figures yet"** means there's nothing to do but use
   the tool once.
 - **The tick on each bar** marks how much of the window's time has passed. A bar
-  past its tick is being used faster than the week is going. Hover a row to see
-  whether, at this rate, it runs out before it resets.
+  past its tick is being used faster than the week is going. When, at that pace,
+  it would be full well before it resets, an orange line under the bar says when
+  ("At this pace, full in 3h"). It waits until a quarter of the window has gone,
+  so one busy morning isn't read as a trend.
 - **"55% used · 2h old"** in grey means these are older figures: the last refresh
   failed, or the vendor sent nothing new, and the row underneath says which. Old
   figures are never preferred over current ones as the tool to use next, and when the
@@ -127,8 +136,9 @@ your Mac's settings.
   Grok Bot last checked, and while Grok Bot is closed, clicking the row opens it.
   Since Grok's tools were unified (Grok CLI 2.0), Grok and Grok Bot share one
   allowance. When both report the same reset, both rows show the newer figure
-  (usually the Grok CLI's, which Leeway can ask for at any time), Grok Bot's row
-  says "Same allowance as Grok", and the menu bar's average and fullest count it once.
+  (usually the Grok CLI's, which Leeway can ask for at any time), they share one
+  section ("Grok · Grok Bot"), Limit Alerts send one notification naming both, and
+  the menu bar's average and fullest count it once.
 - **Past weeks** sit under each weekly allowance: a small bar for how high it got
   each week (up to six), this week so far as an outline, and what it usually
   reaches (or, with one week, what it reached). Until a tool has a finished week,
@@ -170,7 +180,10 @@ server with three read-only tools:
   `offline`, `keychain` or `other`, so agents never have to read the message. A tool
   you've unticked in Settings › Tools is listed with status `turned_off` and no figures.
   Grok Bot carries `shared_with: "grok"` when it draws on Grok's allowance, and
-  `on_demand_uncapped` says work goes on, at a cost, once an allowance is used up.
+  `on_demand_uncapped` says work goes on, at a cost, once an allowance is used up,
+  and `paid_balance` names bought usage left ("120 credits", "$50 prepaid"). Spend
+  rows carry `spend_amount`, `cap_amount` and `currency`; `spend_usd` and `cap_usd`
+  appear only when the currency is USD.
 - **`best_available`**: the tools that are set up, ranked for taking work now:
   tools that aren't blocked first, free allowance before paid, current figures before
   old ones (`figures_current`), then the most room. Optionally among some providers;
