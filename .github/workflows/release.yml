@@ -15,8 +15,43 @@ jobs:
           fetch-depth: 0
       - name: Tag matches VERSION
         run: test "v$(cat VERSION)" = "$GITHUB_REF_NAME"
+      # Optional: with these repository secrets the release is Developer ID signed, notarized and stapled.
+      # Without them it is ad-hoc signed as before. Secrets reach only tag builds of this repository.
+      - name: Load the Developer ID certificate and notary key
+        env:
+          CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          if [ -z "$CERT_P12" ]; then echo "No signing secrets: this release is ad-hoc signed."; exit 0; fi
+          for v in CERT_PASSWORD NOTARY_KEY_P8 NOTARY_KEY_ID NOTARY_ISSUER; do
+            [ -n "${!v}" ] || { echo "::error::Secret for $v is missing"; exit 1; }
+          done
+          KC="$RUNNER_TEMP/signing.keychain-db"
+          KC_PASS="$(uuidgen)"
+          security create-keychain -p "$KC_PASS" "$KC"
+          security set-keychain-settings -lut 3600 "$KC"
+          security unlock-keychain -p "$KC_PASS" "$KC"
+          printf '%s' "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KC" > /dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          ID="$(security find-identity -v -p codesigning "$KC" | awk '/Developer ID Application/ {print $2; exit}')"
+          [ -n "$ID" ] || { echo "::error::MACOS_CERT_P12 has no Developer ID Application identity"; exit 1; }
+          umask 077
+          printf '%s\n' "$NOTARY_KEY_P8" > "$RUNNER_TEMP/notary.p8"
+          { echo "SIGN_ID=$ID"; echo "NOTARY_KEY=$RUNNER_TEMP/notary.p8"
+            echo "NOTARY_KEY_ID=$NOTARY_KEY_ID"; echo "NOTARY_ISSUER=$NOTARY_ISSUER"; echo "NOTARIZED=1"; } >> "$GITHUB_ENV"
       - name: Build, self-test and scan
         run: ./release.sh
+      - name: Remove the signing keychain and notary key
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/notary.p8"
+          [ -f "$RUNNER_TEMP/signing.keychain-db" ] && security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -29,7 +64,7 @@ jobs:
         run: |
           V="$(cat VERSION)"
           awk -v v="## $V" 'index($0, v) == 1 {f=1; next} /^## / {f=0} f' CHANGELOG.md > notes.md
-          cat docs/release-footer.md >> notes.md
+          if [ "$NOTARIZED" = 1 ]; then cat docs/release-footer-notarized.md; else cat docs/release-footer.md; fi >> notes.md
           gh release create "$GITHUB_REF_NAME" dist/Leeway-$V.dmg dist/Leeway-$V.zip dist/SHA256SUMS.txt \
             --title "Leeway $V" --notes-file notes.md
       - name: Point the Homebrew cask at this release
@@ -39,6 +74,12 @@ jobs:
           git fetch origin main
           git checkout -B main origin/main
           sed -i '' -E "s/^  version \".*\"/  version \"$V\"/; s/^  sha256 \"[0-9a-f]{64}\"/  sha256 \"$SUM\"/" Casks/leeway.rb
+          # A notarized build opens normally, so the "Open Anyway" caveat goes.
+          if [ "$NOTARIZED" = 1 ]; then
+            awk '/^  caveats <<~EOS$/ {skip=1} !skip {print} skip && /^  EOS$/ {skip=0}' Casks/leeway.rb \
+              | awk 'NR > 1 && !(prev == "" && $0 == "end") {print prev} {prev=$0} END {print prev}' > cask.tmp
+            mv cask.tmp Casks/leeway.rb
+          fi
           grep -q "version \"$V\"" Casks/leeway.rb && grep -q "sha256 \"$SUM\"" Casks/leeway.rb
           if git diff --quiet -- Casks/leeway.rb; then echo "Cask already at $V"; exit 0; fi
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \

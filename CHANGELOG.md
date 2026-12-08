@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Releases can be signed with a Developer ID and notarized by Apple, so Leeway
+  opens normally on first launch with no Open Anyway step. The release workflow
+  does this when the repository has the signing secrets, and otherwise ad-hoc
+  signs as before. A notarized release must pass macOS's own download check
+  before it's published, and its Homebrew cask drops the Open Anyway note.
+- The release notes' install step now describes Open Anyway, not right-click >
+  Open, which macOS 15 no longer offers.
+
 ## 1.4.2
 
 - When a tool would be full well before it resets at the pace so far, an orange

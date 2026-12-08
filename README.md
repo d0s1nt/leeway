@@ -379,8 +379,21 @@ Expired Sign-ins.
   APIs and can change without notice.
 
 Releases: bump `VERSION`, add a `CHANGELOG.md` section, tag `v<version>` and push the
-tag. The release workflow builds, attests and publishes. For notarized builds, see
-the header of `release.sh`.
+tag. The release workflow builds, attests and publishes.
+
+Notarized releases need an Apple Developer Program membership and five repository
+secrets. Without them, releases are ad-hoc signed:
+
+| Secret | What it holds |
+|---|---|
+| `MACOS_CERT_P12` | A "Developer ID Application" certificate and its private key, exported as `.p12`, base64-encoded |
+| `MACOS_CERT_PASSWORD` | The password set when exporting the `.p12` |
+| `NOTARY_KEY_P8` | The contents of an App Store Connect API key file (`AuthKey_….p8`) |
+| `NOTARY_KEY_ID` | That key's ID |
+| `NOTARY_ISSUER_ID` | The Issuer ID shown above the key list in App Store Connect |
+
+The certificate goes into a throwaway keychain for the build and is deleted after.
+To sign and notarize locally instead, see the header of `release.sh`.
 
 Security issues: see [SECURITY.md](SECURITY.md).
 
