@@ -24,7 +24,7 @@ Swift file you can read in a sitting.
 | Claude | Claude Code signed in | Weekly limits, 5-hour window, share by surface, extra usage |
 | Codex | Codex CLI signed in with ChatGPT | Weekly limit, plan, credits, limit resets |
 | Gemini | Gemini CLI signed in | Per-model quota |
-| Antigravity | `agy` (Antigravity CLI) signed in | Weekly and 5-hour limits for its Gemini models and its Claude and GPT models |
+| Antigravity | `agy` (Antigravity CLI) signed in | Weekly and 5-hour limits for its Gemini models and its Claude and GPT models, with the models each group's limits cover |
 | Grok Build | `grok` CLI signed in | Weekly limit, plan, on-demand (pay-as-you-go) |
 | Grok Bot | Grok Bot desktop app | Included usage, on-demand spend against cap, prepaid balance |
 | Muse Code | `muse` CLI signed in | Weekly and 5-hour windows |
@@ -183,7 +183,8 @@ server with three read-only tools:
   `on_demand_uncapped` says work goes on, at a cost, once an allowance is used up,
   and `paid_balance` names bought usage left ("120 credits", "$50 prepaid"). Spend
   rows carry `spend_amount`, `cap_amount` and `currency`; `spend_usd` and `cap_usd`
-  appear only when the currency is USD.
+  appear only when the currency is USD. `group_models` lists the models that share
+  each group's limits, by the windows' `group` (Antigravity).
 - **`best_available`**: the tools that are set up, ranked for taking work now:
   tools that aren't blocked first, free allowance before paid, current figures before
   old ones (`figures_current`), then the most room. Optionally among some providers;
@@ -245,7 +246,9 @@ By default the app only reads. Specifically:
   own sign-in. At most every 15 minutes (Refresh Now asks again), with the CLI's
   log sent to `/dev/null` so no log files pile up. Its "Claude/GPT" rows are
   Antigravity's own allowance for the Claude and GPT models you can use inside it,
-  separate from your Claude plan.
+  separate from your Claude plan. Antigravity has no per-model limits: every model
+  in a group draws on that group's limits, so each group shows its bars once with a
+  "Models:" line naming the models it covers, as the CLI lists them.
 - **Grok Build:** nothing directly. It runs `grok agent stdio` and asks the agent for
   the usage its own /usage screen shows (no model call, no conversation), so the CLI
   handles its own sign-in.

@@ -96,6 +96,9 @@ struct ProviderStatus {
     /// Usage bought ahead that work can go on with once the allowance is used up: Codex credits, a Grok prepaid
     /// balance. Shown as said ("120 credits", "$5 prepaid").
     var paidBalance: String? = nil
+    /// The models that share each group's limits, by group name, as the vendor lists them (Antigravity's
+    /// "Gemini Models": Gemini 4 Neon, Gemini 4 Carbon, …). Shown under the group's bars.
+    var groupModels: [String: [String]] = [:]
 
     /// Headline figure for the menu bar: the most-used window.
     var displayPlan: String? { [plan, account].compactMap { $0 }.joined(separator: " · ").nilIfEmpty }
@@ -1014,6 +1017,7 @@ struct AntigravityProvider: Provider {
         }
         for g in groups ?? [] {
             let full = g["name"] as? String ?? "Models"
+            if let m = models(in: g) { st.groupModels[full] = m }
             // Short enough for the row's label column: "Gemini Models" → Gemini, "Claude and GPT models" → Claude/GPT
             // (not plain "Claude", which reads as your Claude plan). Agents and the row's tooltip get the full name.
             let shortName = full.contains("Claude") || full.contains("GPT") ? "Claude/GPT" : full.split(separator: " ").first.map(String.init) ?? full
@@ -1034,7 +1038,47 @@ struct AntigravityProvider: Provider {
             }
         }
         if st.windows.isEmpty { st.error = "The Antigravity CLI's /usage output had no limits Leeway knows; its format may have changed. Try Check for Updates." }
+        st.groupModels = st.groupModels.filter { g, _ in st.windows.contains { $0.group == g } }
     }
+
+    /// A group's models: a list if the CLI ever sends one, else from its description, "Models within this group:
+    /// Gemini 4 Neon, Gemini 4 Carbon". A description in any other form gives none rather than a guess.
+    static func models(in g: [String: Any]) -> [String]? {
+        if let list = g["models"] as? [String] { return list.isEmpty ? nil : list }
+        guard let d = g["description"] as? String, let colon = d.firstIndex(of: ":"),
+              d[..<colon].lowercased().contains("model") else { return nil }
+        let names = d[d.index(after: colon)...].split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "."))) }
+            .filter { !$0.isEmpty && $0.count <= 60 }
+        return names.isEmpty ? nil : names
+    }
+}
+
+/// A model list short enough for one line, without losing a name: a run sharing all but the last word says the
+/// shared part once ("Gemini 4 Neon, Carbon, Hydrogen"), and "Orchestrator (Neon)", "Orchestrator (Carbon)" become
+/// "Orchestrator (Neon, Carbon)".
+func compactModelList(_ names: [String]) -> String {
+    var parts: [String] = []
+    var run: (base: String, items: [String], paren: Bool)? = nil
+    func flush() {
+        guard let r = run else { return }
+        parts.append(r.paren ? "\(r.base) (\(r.items.joined(separator: ", ")))"
+                             : ([r.base.isEmpty ? r.items[0] : "\(r.base) \(r.items[0])"] + r.items.dropFirst()).joined(separator: ", "))
+        run = nil
+    }
+    for n in names {
+        if n.hasSuffix(")"), let open = n.lastIndex(of: "("), open > n.startIndex {
+            let base = n[..<open].trimmingCharacters(in: .whitespaces), inner = String(n[n.index(after: open)..<n.index(before: n.endIndex)])
+            if let r = run, r.paren, r.base == base { run!.items.append(inner); continue }
+            flush(); run = (base, [inner], true); continue
+        }
+        let words = n.split(separator: " ")
+        let base = words.dropLast().joined(separator: " "), last = words.last.map(String.init) ?? n
+        if let r = run, !r.paren, !base.isEmpty, r.base == base { run!.items.append(last); continue }
+        flush(); run = (base, [last], false)
+    }
+    flush()
+    return parts.joined(separator: ", ")
 }
 
 struct GrokProvider: Provider {
@@ -1882,6 +1926,12 @@ func providerRows(_ s: ProviderStatus, history: UsageHistory.Store = [:], firstW
         }
         if withHistory.contains(w.label), let h = HistoryRowView.make(history[UsageHistory.key(s.name, w.label)]),
            firstWeekRows || h.firstShows == nil { rows.append(h) }
+        // Which models share the limits just shown, once, after the group's last row.
+        if let g = w.group, let models = s.groupModels[g], s.windows.last(where: { $0.group == g })?.label == w.label {
+            let row = NoteRowView("Models: " + compactModelList(models), maxLines: 2)
+            row.toolTip = "\(g) share these limits:\n" + models.joined(separator: "\n")
+            rows.append(row)
+        }
     }
     if capInReserve, s.windows.contains(where: { $0.kind == .spend && $0.isFull }) {
         let back = s.headlineWindows.compactMap(\.resetsAt).max().map { " until it resets in \(relative($0))" } ?? ""
@@ -2856,7 +2906,8 @@ if let i = CommandLine.arguments.firstIndex(of: "--render-preview"), i + 1 < Com
         ProviderStatus(name: "Codex", short: "X", plan: "Pro", windows: [w("Weekly limit", 31, 4.2)]),
         ProviderStatus(name: "Antigravity", short: "A", windows: [UsageWindow(label: "Gemini weekly", usedPercent: 22, resetsAt: Date().addingTimeInterval(5.6 * day), windowSeconds: oneWeek, scoped: true, group: "Gemini Models"),
                                                                   UsageWindow(label: "Gemini 5-hour", usedPercent: 35, resetsAt: Date().addingTimeInterval(3 * 3600), kind: .short, windowSeconds: fiveHours, group: "Gemini Models"),
-                                                                  UsageWindow(label: "Claude/GPT weekly", usedPercent: 8, resetsAt: Date().addingTimeInterval(6.1 * day), windowSeconds: oneWeek, scoped: true, group: "Claude and GPT models")]),
+                                                                  UsageWindow(label: "Claude/GPT weekly", usedPercent: 8, resetsAt: Date().addingTimeInterval(6.1 * day), windowSeconds: oneWeek, scoped: true, group: "Claude and GPT models")],
+                       groupModels: ["Gemini Models": ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Orchestrator (Neon)", "Orchestrator (Carbon)"], "Claude and GPT models": ["Claude Opus 5.5", "Claude Sonnet 5.5"]]),
         ProviderStatus(name: "Grok", short: "K", plan: "SuperGrok", windows: [w("Weekly limit", 12, 5.1)]),
         ProviderStatus(name: "Grok Bot", short: "B", plan: "Grok Bot Plan", windows: [w("Included usage", 27, 6.3), w("On-demand", 40, nil, kind: .spend, len: nil, money: .init(used: 32, cap: 80))]),
         ProviderStatus(name: "Muse", short: "M", plan: "Muse Code Power Usage", windows: [w("Weekly", 64, 3.4), w("5-hour window", 92, 0.08, kind: .short, len: fiveHours)]),
@@ -2977,13 +3028,15 @@ enum UsageExport {
                 "shared_with": s.sharedWith.map(id) as Any? ?? NSNull(),
                 "on_demand_uncapped": s.onDemandUncapped,
                 "paid_balance": s.paidBalance as Any? ?? NSNull(),
+                "group_models": s.groupModels,
             ]
         }
         providers += allProviders.filter { off.contains(id($0.name)) }.map { p in
             ["id": id(p.name), "name": p.name, "status": "turned_off", "plan": NSNull(), "error_kind": NSNull(), "needs_setup": false,
              "figures_current": false, "usable_now": false, "paid_only": false, "blocked_until": NSNull(), "data_age_seconds": NSNull(),
              "used_percent": NSNull(), "remaining_percent": NSNull(), "resets_at": NSNull(), "windows": [] as [Any],
-             "message": "Turned off in Leeway's Settings › Tools", "data_as_of": NSNull(), "shared_with": NSNull(), "on_demand_uncapped": false, "paid_balance": NSNull()]
+             "message": "Turned off in Leeway's Settings › Tools", "data_as_of": NSNull(), "shared_with": NSNull(), "on_demand_uncapped": false, "paid_balance": NSNull(),
+             "group_models": [String: [String]]()]
         }
         return ["schema_version": schemaVersion, "app": productName, "version": appVersion, "generated_at": isoString(generated), "providers": providers]
     }
@@ -3028,6 +3081,7 @@ enum UsageExport {
             st.sharedWith = (p["shared_with"] as? String).flatMap { sid in allProviders.first { id($0.name) == sid }?.name }
             st.onDemandUncapped = p["on_demand_uncapped"] as? Bool ?? false
             st.paidBalance = p["paid_balance"] as? String
+            st.groupModels = p["group_models"] as? [String: [String]] ?? [:]
             st.windows = (p["windows"] as? [[String: Any]] ?? []).compactMap { w in
                 guard let l = w["label"] as? String, let u = w["used_percent"] as? Double else { return nil }
                 let kind = (w["kind"] as? String).flatMap(UsageWindow.Kind.init(rawValue:)) ?? ((w["counts_toward_headline"] as? Bool ?? true) ? .allowance : .short)
@@ -3682,7 +3736,7 @@ enum SelfTest {
         // Antigravity: the CLI's own /usage JSON. Two groups of models, each with a weekly and a 5-hour limit; the
         // tool can take work while either group has nothing full.
         func agUsage(gWeek: String, g5: String, cWeek: String, c5: String, cReset: String = "1970-01-01T00:00:00Z") -> String {
-            #"warming up\n{"conversation_id":"","status":"SUCCESS","response":"…","usage":{"total_tokens":0},"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly",\#(gWeek),"reset_time":"2030-03-20T10:00:00Z"},{"id":"gemini-5h","window":"5h",\#(g5),"reset_time":"2030-03-15T15:00:00Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly",\#(cWeek),"reset_time":"\#(cReset)"},{"id":"3p-5h","window":"5h",\#(c5),"reset_time":"\#(cReset)"}]},{"name":"Later","buckets":[{"window":"monthly","remaining_fraction":0.5}]}]}}}"#
+            #"warming up\n{"conversation_id":"","status":"SUCCESS","response":"…","usage":{"total_tokens":0},"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)","buckets":[{"id":"gemini-weekly","window":"weekly",\#(gWeek),"reset_time":"2030-03-20T10:00:00Z"},{"id":"gemini-5h","window":"5h",\#(g5),"reset_time":"2030-03-15T15:00:00Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly",\#(cWeek),"reset_time":"\#(cReset)"},{"id":"3p-5h","window":"5h",\#(c5),"reset_time":"\#(cReset)"}]},{"name":"Later","buckets":[{"window":"monthly","remaining_fraction":0.5}]}]}}}"#
         }
         var ag = blank("Antigravity")
         AntigravityProvider.parse(agUsage(gWeek: #""remaining_fraction":0.6"#, g5: #""remaining_fraction":0"#, cWeek: #""remaining_fraction":1"#, c5: #""remaining_fraction":1"#), into: &ag)
@@ -3690,6 +3744,18 @@ enum SelfTest {
               && ag.windows.map(\.usedPercent).map { $0.rounded() } == [40, 100, 0] && ag.windows[2].resetsAt == nil && ag.windows[1].kind == .short
               && ag.windows[2].group == "Claude and GPT models" && ag.headline.map { $0.rounded() } == 40, "antigravity usage \(ag.windows.map(\.label)) \(String(describing: ag.error))")
         check(ag.availability == .available, "antigravity: one group full, the other free, still usable")
+        check(ag.groupModels == ["Gemini Models": ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Orchestrator (Neon)", "Orchestrator (Carbon)"]],
+              "antigravity: a group's models come from its description \(ag.groupModels)")
+        check(compactModelList(ag.groupModels["Gemini Models"] ?? []) == "Gemini 4 Neon, Carbon, Hydrogen, Orchestrator (Neon, Carbon)"
+              && compactModelList(["Claude Opus 5.5", "Claude Sonnet 5.5"]) == "Claude Opus 5.5, Claude Sonnet 5.5"
+              && compactModelList(["Flash"]) == "Flash" && compactModelList(["A (x)", "B 1", "B 2", "A (y)"]) == "A (x), B 1, 2, A (y)",
+              "model list shortened without losing a name")
+        check(AntigravityProvider.models(in: ["description": "Shared weekly limit. Resets Monday"]) == nil
+              && AntigravityProvider.models(in: ["models": ["X 1"], "description": "Models: Y"]) == ["X 1"]
+              && AntigravityProvider.models(in: ["description": "Models in this group: Claude Opus 5.5, Claude Sonnet 5.5."]) == ["Claude Opus 5.5", "Claude Sonnet 5.5"],
+              "a description that isn't a model list gives none")
+        let agRows = providerRows(ag).compactMap { ($0 as? NoteRowView)?.text.string }
+        check(agRows == ["Models: Gemini 4 Neon, Carbon, Hydrogen, Orchestrator (Neon, Carbon)"], "model row after its group's last bar \(agRows)")
         var agBoth = blank("Antigravity")
         AntigravityProvider.parse(agUsage(gWeek: #""remaining_fraction":0.6"#, g5: "\"x\":0", cWeek: "\"x\":0", c5: #""remaining_fraction":0.9"#, cReset: "2030-03-18T09:00:00Z"), into: &agBoth)
         check(agBoth.windows[1].usedPercent == 100 && agBoth.availability == .blocked(until: iso("2030-03-15T15:00:00Z")),
@@ -3699,7 +3765,8 @@ enum SelfTest {
         check(agOut.error.map(AppDelegate.needsUser) == true && agOdd.error.map(UsageExport.errorKind) == "format_changed", "antigravity sign-in and format errors")
         let agBack = UsageExport.load(from: { let u = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("leeway-selftest-ag-\(getpid()).json")
                                              try? UsageExport.data([ag]).write(to: u); return u }())
-        check(agBack.first?.windows.compactMap(\.group).count == 3 && agBack.first?.availability == .available, "antigravity groups survive a restart")
+        check(agBack.first?.windows.compactMap(\.group).count == 3 && agBack.first?.availability == .available
+              && agBack.first?.groupModels == ag.groupModels, "antigravity groups and their models survive a restart")
         // Tools turned off in Settings › Tools: listed for agents as turned off, with no figures, and never read back.
         let offObj = UsageExport.object([exp, k], off: ["codex", "gemini"])["providers"] as? [[String: Any]] ?? []
         let offIds = offObj.map { $0["id"] as? String ?? "" }

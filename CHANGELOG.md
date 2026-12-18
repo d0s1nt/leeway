@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Antigravity names the models under each group's bars ("Models: Claude Opus
+  5.5, Claude Sonnet 5.5"), since every model in a group shares its limits. Hover
+  for the full list. Agents get it as `group_models`.
 - Releases can be signed with a Developer ID and notarized by Apple, so Leeway
   opens normally on first launch with no Open Anyway step. The release workflow
   does this when the repository has the signing secrets, and otherwise ad-hoc
